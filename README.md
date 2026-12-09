@@ -63,7 +63,10 @@ Interactive OpenAPI docs are available at `http://localhost:8080/docs`.
 | Method | Path | Description |
 | --- | --- | --- |
 | `GET` | `/health` | Health check |
+| `GET` | `/api/v1/services/discover` | Fast Cloud Run + App Engine service discovery (used by the web dashboard) |
+| `POST` | `/api/v1/services/check-logs` | Stateless time-bounded log check for a batch of services (App Engine Standard safe) |
 | `GET` | `/api/v1/services/last-access` | Combined Cloud Run + App Engine last-access report |
+| `GET` | `/api/v1/services/last-access/stream` | Incremental SSE stream of services and last-access logs |
 | `GET` | `/api/v1/services/cloud-run/last-access` | Cloud Run services only |
 | `GET` | `/api/v1/services/app-engine/last-access` | App Engine services only |
 
@@ -170,6 +173,10 @@ gcloud run deploy gcp-service-last-access \
 ```bash
 gcloud app deploy app.yaml --project your-gcp-project-id
 ```
+
+### Continuous Deployment via Cloud Build
+
+This repository includes `cloudbuild.yaml` to run unit tests and deploy `app.yaml` to App Engine (`gcloud app deploy app.yaml --quiet --promote`). Connect the repository in Cloud Build (Repositories / Triggers) and point a push trigger on `main` to `cloudbuild.yaml`.
 
 ## Running Tests
 

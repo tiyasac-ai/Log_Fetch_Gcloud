@@ -390,12 +390,142 @@ class AnalyzerEndToEndTests(unittest.TestCase):
         html_resp = asyncio.run(fastapi_app.dashboard())
         self.assertEqual(html_resp.status_code, 200)
         self.assertIn(b"GCP Services", html_resp.body)
-        self.assertIn(b"/api/v1/services/last-access/stream", html_resp.body)
-        self.assertIn(b"EventSource", html_resp.body)
+        self.assertIn(b"/api/v1/services/discover", html_resp.body)
+        self.assertIn(b"/api/v1/services/check-logs", html_resp.body)
+
+        fav_resp = asyncio.run(fastapi_app.favicon())
+        self.assertEqual(fav_resp.status_code, 204)
 
         summary = asyncio.run(fastapi_app.config_summary())
         self.assertIn("project_id", summary)
         self.assertNotIn("google_application_credentials", summary)
+
+    def test_client_getters_do_not_deadlock_with_adc_credentials(self):
+        """Regression test: calling client getters when google_application_credentials is None
+        must not self-deadlock on _client_lock."""
+        import sys
+        import threading
+
+        analyzer = GCPLogAccessAnalyzer(
+            config=AppConfig(project_id="demo-proj", google_application_credentials=None),
+        )
+
+        fake_run_mod = SimpleNamespace(ServicesClient=lambda **kw: ("run", kw))
+        fake_ae_mod = SimpleNamespace(
+            ServicesClient=lambda **kw: ("ae_svc", kw),
+            ApplicationsClient=lambda **kw: ("ae_app", kw),
+        )
+        fake_logging_mod = SimpleNamespace(Client=lambda **kw: ("log", kw))
+        fake_cloud_pkg = SimpleNamespace(
+            run_v2=fake_run_mod,
+            appengine_admin_v1=fake_ae_mod,
+            logging=fake_logging_mod,
+        )
+
+        results: dict[str, object] = {}
+        done = threading.Event()
+
+        def worker():
+            with mock.patch.dict(
+                sys.modules,
+                {
+                    "google.cloud": fake_cloud_pkg,
+                    "google.cloud.run_v2": fake_run_mod,
+                    "google.cloud.appengine_admin_v1": fake_ae_mod,
+                    "google.cloud.logging": fake_logging_mod,
+                },
+            ):
+                results["run"] = analyzer._get_run_client()
+                results["ae_svc"] = analyzer._get_appengine_services_client()
+                results["ae_app"] = analyzer._get_appengine_apps_client()
+                results["log"] = analyzer._get_logging_client("demo-proj")
+            done.set()
+
+        t = threading.Thread(target=worker, daemon=True)
+        t.start()
+        self.assertTrue(done.wait(timeout=3.0), "Client getters deadlocked on _client_lock!")
+        self.assertEqual(results["run"], ("run", {}))
+        self.assertEqual(results["ae_svc"], ("ae_svc", {}))
+        self.assertEqual(results["ae_app"], ("ae_app", {}))
+        self.assertEqual(results["log"], ("log", {"project": "demo-proj"}))
+
+    def test_discover_and_check_logs_step_stateless_flow(self):
+        run_client = _FakeRunClient(
+            by_parent={
+                "projects/demo-proj/locations/-": [
+                    SimpleNamespace(
+                        name="projects/demo-proj/locations/us-central1/services/svc-a",
+                        uri="https://svc-a.run.app",
+                        update_time=None,
+                    ),
+                    SimpleNamespace(
+                        name="projects/demo-proj/locations/us-central1/services/svc-b",
+                        uri="https://svc-b.run.app",
+                        update_time=None,
+                    ),
+                ]
+            }
+        )
+        ae_services_client = _FakeAppEngineServicesClient(
+            services=[SimpleNamespace(id="default", name="apps/demo-proj/services/default")]
+        )
+        logging_client = _FakeLoggingClient(
+            entries_by_service={
+                "svc-a": [
+                    SimpleNamespace(
+                        timestamp=datetime(2026, 12, 8, 17, 0, 0, tzinfo=timezone.utc),
+                        log_name="projects/demo-proj/logs/run.googleapis.com%2Frequests",
+                        severity="INFO",
+                        http_request={"requestMethod": "GET", "status": 200},
+                        payload=None,
+                        resource=SimpleNamespace(
+                            labels={"service_name": "svc-a", "location": "us-central1"}
+                        ),
+                    )
+                ]
+            }
+        )
+        analyzer = GCPLogAccessAnalyzer(
+            config=AppConfig(project_id="demo-proj"),
+            run_client=run_client,
+            appengine_services_client=ae_services_client,
+            appengine_apps_client=_FakeAppEngineAppsClient(),
+            logging_client=logging_client,
+            logging_min_interval_seconds=0.0,
+            now_fn=lambda: self.fixed_now,
+            sleep_fn=lambda _: None,
+        )
+
+        discovered = analyzer.discover_services(project_id="demo-proj")
+        self.assertEqual(discovered["project_id"], "demo-proj")
+        self.assertEqual(len(discovered["services"]), 3)
+        self.assertTrue(all(s["status"] == "pending" for s in discovered["services"]))
+
+        cr_batch = [
+            DiscoveredService(
+                platform=Platform.CLOUD_RUN,
+                service_name=s["service_name"],
+                location=s["location"],
+                url=s["url"],
+            )
+            for s in discovered["services"]
+            if s["platform"] == "cloud_run"
+        ]
+        step = analyzer.check_services_logs_step(
+            project_id="demo-proj",
+            platform=Platform.CLOUD_RUN,
+            services=cr_batch,
+            lookback_days=30,
+            log_scope=LogScope.REQUESTS,
+            max_seconds=10.0,
+        )
+        self.assertTrue(step["done"])
+        self.assertEqual(step["remaining"], [])
+        by_name = {s["service_name"]: s for s in step["resolved"]}
+        self.assertEqual(by_name["svc-a"]["last_access_date"], "2026-12-08")
+        self.assertEqual(by_name["svc-a"]["status"], "checked")
+        self.assertIsNone(by_name["svc-b"]["last_access_date"])
+        self.assertEqual(by_name["svc-b"]["status"], "checked")
 
     def test_stream_services_last_access_emits_incremental_events(self):
         run_client = _FakeRunClient(

@@ -755,7 +755,8 @@ class GCPLogAccessAnalyzer:
         self._credentials_project_id: str | None = None
         self._credentials_loaded = credentials is not None
         self._logging_clients: dict[str, Any] = {}
-        self._client_lock = threading.Lock()
+        self._credentials_lock = threading.Lock()
+        self._client_lock = threading.RLock()
         configured_concurrency = self._config.log_fetch_max_concurrency
         self.max_concurrency = max(1, min(max_concurrency or configured_concurrency, 20))
         self._logging_batch_size = max(1, min(logging_batch_size, 100))
@@ -769,7 +770,7 @@ class GCPLogAccessAnalyzer:
 
     def _get_credentials(self) -> tuple[Any | None, str | None]:
         if not self._credentials_loaded:
-            with self._client_lock:
+            with self._credentials_lock:
                 if not self._credentials_loaded:
                     creds, cred_project = load_gcp_credentials(
                         self._config.google_application_credentials,
@@ -782,33 +783,33 @@ class GCPLogAccessAnalyzer:
 
     def _get_run_client(self) -> Any:
         if self._run_client is None:
+            credentials, _ = self._get_credentials()
             with self._client_lock:
                 if self._run_client is None:
                     from google.cloud import run_v2
 
-                    credentials, _ = self._get_credentials()
                     kwargs = {"credentials": credentials} if credentials is not None else {}
                     self._run_client = run_v2.ServicesClient(**kwargs)
         return self._run_client
 
     def _get_appengine_services_client(self) -> Any:
         if self._appengine_services_client is None:
+            credentials, _ = self._get_credentials()
             with self._client_lock:
                 if self._appengine_services_client is None:
                     from google.cloud import appengine_admin_v1
 
-                    credentials, _ = self._get_credentials()
                     kwargs = {"credentials": credentials} if credentials is not None else {}
                     self._appengine_services_client = appengine_admin_v1.ServicesClient(**kwargs)
         return self._appengine_services_client
 
     def _get_appengine_apps_client(self) -> Any:
         if self._appengine_apps_client is None:
+            credentials, _ = self._get_credentials()
             with self._client_lock:
                 if self._appengine_apps_client is None:
                     from google.cloud import appengine_admin_v1
 
-                    credentials, _ = self._get_credentials()
                     kwargs = {"credentials": credentials} if credentials is not None else {}
                     self._appengine_apps_client = appengine_admin_v1.ApplicationsClient(**kwargs)
         return self._appengine_apps_client
@@ -816,12 +817,12 @@ class GCPLogAccessAnalyzer:
     def _get_logging_client(self, project_id: str) -> Any:
         if self._logging_client is not None:
             return self._logging_client
+        credentials, _ = self._get_credentials()
         with self._client_lock:
             client = self._logging_clients.get(project_id)
             if client is None:
                 from google.cloud import logging as cloud_logging
 
-                credentials, _ = self._get_credentials()
                 kwargs: dict[str, Any] = {"project": project_id}
                 if credentials is not None:
                     kwargs["credentials"] = credentials
@@ -1102,7 +1103,7 @@ class GCPLogAccessAnalyzer:
                 # list_log_entries returns a ListLogEntriesPager initialized with the
                 # first page's response; reading .entries and .next_page_token performs
                 # strictly ONE RPC (preventing hidden multi-page scans).
-                return gapic_api.list_log_entries(request=request)
+                return gapic_api.list_log_entries(request=request, timeout=30.0)
 
             pager = _call_with_backoff(
                 _single_gapic_page,
@@ -1639,3 +1640,254 @@ class GCPLogAccessAnalyzer:
             log_scope=log_scope,
             sort_by=sort_by,
         )
+
+    def discover_services(
+        self,
+        *,
+        project_id: str | None = None,
+        platforms: Sequence[Platform] | None = None,
+        regions: Sequence[str] | str | None = None,
+        lookback_days: int = 30,
+        log_scope: LogScope = LogScope.REQUESTS,
+    ) -> dict[str, Any]:
+        """Discover Cloud Run & App Engine services quickly without fetching logs yet.
+
+        Ideal for App Engine Standard and other buffered proxies where short, stateless
+        HTTP requests provide real incremental UI updates without SSE response buffering.
+        """
+        if lookback_days < 1 or lookback_days > 3650:
+            raise ConfigurationError("lookback_days must be between 1 and 3650.")
+
+        cred_project_id: str | None = None
+        needs_real_client = (
+            self._run_client is None
+            or self._appengine_services_client is None
+            or self._logging_client is None
+        )
+        if self._config.google_application_credentials and needs_real_client and not self._credentials_loaded:
+            _, cred_project_id = self._get_credentials()
+        else:
+            cred_project_id = self._credentials_project_id
+
+        resolved_project = resolve_project_id(
+            project_id,
+            config=self._config,
+            credentials_project_id=cred_project_id,
+        )
+        target_platforms = list(dict.fromkeys(platforms or [Platform.CLOUD_RUN, Platform.APP_ENGINE]))
+
+        parsed_regions = parse_regions_input(regions)
+        if parsed_regions is None and self._config.cloud_run_regions:
+            parsed_regions = parse_regions_input(self._config.cloud_run_regions)
+
+        now_utc = to_utc_datetime(self._now_fn())
+        assert now_utc is not None
+        window_start = now_utc - timedelta(days=lookback_days)
+
+        def _discover_one(platform: Platform) -> tuple[list[DiscoveredService], list[str]]:
+            if platform == Platform.CLOUD_RUN:
+                return self.discover_cloud_run_services(resolved_project, regions=parsed_regions)
+            return self.discover_app_engine_services(resolved_project)
+
+        discovered: list[DiscoveredService] = []
+        warnings: list[str] = []
+        if len(target_platforms) == 1:
+            svcs, warns = _discover_one(target_platforms[0])
+            discovered.extend(svcs)
+            warnings.extend(warns)
+        else:
+            with ThreadPoolExecutor(max_workers=len(target_platforms)) as executor:
+                futures = [executor.submit(_discover_one, p) for p in target_platforms]
+                for future in as_completed(futures):
+                    svcs, warns = future.result()
+                    discovered.extend(svcs)
+                    warnings.extend(warns)
+
+        return {
+            "project_id": resolved_project,
+            "generated_at": now_utc.isoformat(),
+            "lookback_days": lookback_days,
+            "window_start": window_start.isoformat(),
+            "log_scope": log_scope.value,
+            "platforms_queried": [p.value for p in target_platforms],
+            "services": [self._serialize_discovered_service(s) for s in discovered],
+            "warnings": warnings,
+        }
+
+    def check_services_logs_step(
+        self,
+        *,
+        project_id: str | None,
+        platform: Platform,
+        services: Sequence[DiscoveredService],
+        lookback_days: int = 30,
+        log_scope: LogScope = LogScope.REQUESTS,
+        include_latest_log: bool = True,
+        max_seconds: float = 10.0,
+    ) -> dict[str, Any]:
+        """Run a time-bounded batched exclusion sweep for a chunk of services on one platform.
+
+        Returns newly resolved services plus any still-unresolved services so the caller
+        can issue another short stateless HTTP call without hitting App Engine buffering
+        or request timeout limits.
+        """
+        if lookback_days < 1 or lookback_days > 3650:
+            raise ConfigurationError("lookback_days must be between 1 and 3650.")
+
+        cred_project_id: str | None = None
+        if self._config.google_application_credentials and self._logging_client is None and not self._credentials_loaded:
+            _, cred_project_id = self._get_credentials()
+        else:
+            cred_project_id = self._credentials_project_id
+
+        resolved_project = resolve_project_id(
+            project_id,
+            config=self._config,
+            credentials_project_id=cred_project_id,
+        )
+        now_utc = to_utc_datetime(self._now_fn())
+        assert now_utc is not None
+        window_start = now_utc - timedelta(days=lookback_days)
+
+        if not services:
+            return {
+                "project_id": resolved_project,
+                "platform": platform.value,
+                "resolved": [],
+                "remaining": [],
+                "done": True,
+                "warnings": [],
+            }
+
+        try:
+            logging_client = self._get_logging_client(resolved_project)
+        except Exception as exc:
+            raise AuthenticationError(
+                f"Failed to initialize Cloud Logging client for project '{resolved_project}': {exc}"
+            ) from exc
+
+        unresolved: dict[tuple[Platform, str, str], DiscoveredService] = {
+            _service_lookup_key(svc.platform, svc.service_name, svc.location): svc
+            for svc in services
+        }
+        resolved_records: list[ServiceAccessRecord] = []
+        warnings: list[str] = []
+        max_empty_pages_per_round = 15
+        started_at = time.monotonic()
+        budget = max(1.0, min(max_seconds, 45.0))
+        exhausted = False
+        timed_out_budget = False
+        rpc_calls = 0
+
+        try:
+            while unresolved:
+                if rpc_calls > 0 and (time.monotonic() - started_at) >= budget:
+                    timed_out_budget = True
+                    break
+
+                log_filter = build_batch_log_filter(
+                    project_id=resolved_project,
+                    platform=platform,
+                    services=list(unresolved.values()),
+                    window_start=window_start,
+                    log_scope=log_scope,
+                )
+                page_token: str | None = None
+                empty_pages = 0
+
+                while unresolved:
+                    if rpc_calls > 0 and (time.monotonic() - started_at) >= budget:
+                        timed_out_budget = True
+                        break
+
+                    entries, next_page_token = self._fetch_logging_page(
+                        logging_client,
+                        resolved_project,
+                        log_filter,
+                        page_size=self._logging_page_size,
+                        page_token=page_token,
+                    )
+                    rpc_calls += 1
+                    newly_resolved = False
+
+                    for entry in entries:
+                        entry_key = _extract_entry_service_key(entry, platform)
+                        if entry_key is None:
+                            continue
+                        matched_key = entry_key
+                        if matched_key not in unresolved and platform == Platform.CLOUD_RUN:
+                            fallback_key = _service_lookup_key(Platform.CLOUD_RUN, entry_key[2], None)
+                            if fallback_key in unresolved:
+                                matched_key = fallback_key
+                        if matched_key not in unresolved:
+                            continue
+
+                        summary = extract_latest_log_summary(entry, platform)
+                        if summary is not None:
+                            svc_obj = unresolved.pop(matched_key)
+                            resolved_records.append(
+                                self._build_access_record(svc_obj, summary, now_utc)
+                            )
+                            newly_resolved = True
+
+                    if not unresolved:
+                        exhausted = True
+                        break
+
+                    if not next_page_token:
+                        exhausted = True
+                        break
+
+                    if newly_resolved:
+                        break
+
+                    empty_pages += 1
+                    if empty_pages >= max_empty_pages_per_round or next_page_token == "__more__":
+                        warnings.append(
+                            f"Stopped scanning {platform.value} logs after {empty_pages} "
+                            f"non-matching page(s); {len(unresolved)} service(s) may still have "
+                            "older logs inside the lookback window."
+                        )
+                        exhausted = True
+                        break
+                    page_token = next_page_token
+
+                if exhausted or timed_out_budget:
+                    break
+        except Exception as exc:
+            logger.warning(
+                "Failed during step %s log fetch (%d unresolved service(s)): %s",
+                platform.value,
+                len(unresolved),
+                exc,
+            )
+            for svc_obj in unresolved.values():
+                resolved_records.append(
+                    self._build_access_record(svc_obj, None, now_utc, error=str(exc))
+                )
+            unresolved.clear()
+            exhausted = True
+
+        remaining_payload: list[dict[str, Any]] = []
+        if exhausted or not unresolved:
+            for svc_obj in unresolved.values():
+                resolved_records.append(self._build_access_record(svc_obj, None, now_utc))
+            done = True
+        else:
+            remaining_payload = [
+                self._serialize_discovered_service(svc_obj)
+                for svc_obj in unresolved.values()
+            ]
+            done = False
+
+        return {
+            "project_id": resolved_project,
+            "platform": platform.value,
+            "resolved": [
+                self._serialize_access_record(r, include_latest_log=include_latest_log)
+                for r in resolved_records
+            ],
+            "remaining": remaining_payload,
+            "done": done,
+            "warnings": warnings,
+        }

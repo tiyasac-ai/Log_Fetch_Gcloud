@@ -13,5 +13,7 @@ GCloud/
 tests/
 Dockerfile
 .dockerignore
+.github/
+cloudbuild.yaml
 README.md
 *.zip

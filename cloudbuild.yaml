@@ -1,0 +1,22 @@
+steps:
+  - id: unit-tests
+    name: python:3.12-slim
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        pip install --no-cache-dir -r requirements.txt
+        python3 -m unittest discover -s tests -v
+
+  - id: deploy-app-engine
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk
+    entrypoint: gcloud
+    args:
+      - app
+      - deploy
+      - app.yaml
+      - --quiet
+      - --promote
+
+options:
+  logging: CLOUD_LOGGING_ONLY

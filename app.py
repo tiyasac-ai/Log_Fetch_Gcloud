@@ -21,12 +21,14 @@ from config import ConfigLoadError, load_config
 from gcp_service import (
     AuthenticationError,
     ConfigurationError,
+    DiscoveredService,
     GCPLogAccessAnalyzer,
     LogScope,
     Platform,
     ServiceAccessReport,
     SortOrder,
     render_report_csv,
+    to_utc_datetime,
 )
 
 APP_CONFIG = load_config()
@@ -103,6 +105,24 @@ class ServiceLastAccessReportResponse(BaseModel):
     summary: ReportSummaryResponse
     services: list[ServiceLastAccessItem]
     warnings: list[str] = Field(default_factory=list)
+
+
+class CheckLogsServiceInput(BaseModel):
+    platform: Platform
+    service_name: str
+    location: str | None = None
+    url: str | None = None
+    last_deployed_at: datetime | None = None
+
+
+class CheckLogsBatchRequest(BaseModel):
+    project_id: str | None = None
+    platform: Platform
+    services: list[CheckLogsServiceInput] = Field(default_factory=list, max_length=100)
+    lookback_days: int = Field(default=DEFAULT_LOOKBACK_DAYS, ge=1, le=3650)
+    log_scope: LogScope = LogScope.REQUESTS
+    include_latest_log: bool = True
+    max_seconds: float = Field(default=10.0, ge=1.0, le=45.0)
 
 
 app = FastAPI(
@@ -226,6 +246,11 @@ async def dashboard() -> HTMLResponse:
     return HTMLResponse(content=DASHBOARD_HTML_PATH.read_text(encoding="utf-8"))
 
 
+@app.get("/favicon.ico", include_in_schema=False)
+async def favicon() -> Response:
+    return Response(status_code=204)
+
+
 @app.get("/api/v1/info", tags=["meta"])
 async def api_info() -> dict[str, object]:
     return {
@@ -235,6 +260,8 @@ async def api_info() -> dict[str, object]:
         "endpoints": {
             "health": "/health",
             "config_summary": "/api/v1/config-summary",
+            "discover_services": "/api/v1/services/discover",
+            "check_logs_batch": "/api/v1/services/check-logs",
             "all_services": "/api/v1/services/last-access",
             "stream_services": "/api/v1/services/last-access/stream",
             "cloud_run_only": "/api/v1/services/cloud-run/last-access",
@@ -403,6 +430,83 @@ async def stream_all_services_last_access(
             "X-Accel-Buffering": "no",
         },
     )
+
+
+@app.get(
+    "/api/v1/services/discover",
+    tags=["services"],
+    summary="Discover Cloud Run & App Engine services quickly without fetching logs",
+)
+async def discover_all_services(
+    project_id: Annotated[str | None, Query()] = None,
+    platforms: Annotated[list[Platform] | None, Query()] = None,
+    regions: Annotated[list[str] | None, Query()] = None,
+    lookback_days: Annotated[int, Query(ge=1, le=3650)] = DEFAULT_LOOKBACK_DAYS,
+    log_scope: Annotated[LogScope, Query()] = LogScope.REQUESTS,
+    analyzer: GCPLogAccessAnalyzer = Depends(get_analyzer),
+) -> dict[str, Any]:
+    selected_platforms = platforms or [Platform.CLOUD_RUN, Platform.APP_ENGINE]
+    try:
+        return await asyncio.to_thread(
+            analyzer.discover_services,
+            project_id=project_id,
+            platforms=selected_platforms,
+            regions=regions,
+            lookback_days=lookback_days,
+            log_scope=log_scope,
+        )
+    except (ConfigurationError, ConfigLoadError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except AuthenticationError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Unexpected error discovering GCP services")
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to discover GCP services: {exc}",
+        ) from exc
+
+
+@app.post(
+    "/api/v1/services/check-logs",
+    tags=["services"],
+    summary="Check latest Cloud Logging entries for a batch of services (App Engine friendly)",
+)
+async def check_services_logs_batch(
+    payload: CheckLogsBatchRequest,
+    analyzer: GCPLogAccessAnalyzer = Depends(get_analyzer),
+) -> dict[str, Any]:
+    discovered_batch = [
+        DiscoveredService(
+            platform=payload.platform,
+            service_name=item.service_name,
+            location=item.location,
+            url=item.url,
+            last_deployed_at=to_utc_datetime(item.last_deployed_at),
+        )
+        for item in payload.services
+    ]
+    try:
+        return await asyncio.to_thread(
+            analyzer.check_services_logs_step,
+            project_id=payload.project_id,
+            platform=payload.platform,
+            services=discovered_batch,
+            lookback_days=payload.lookback_days,
+            log_scope=payload.log_scope,
+            include_latest_log=payload.include_latest_log,
+            max_seconds=payload.max_seconds,
+        )
+    except (ConfigurationError, ConfigLoadError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except AuthenticationError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Unexpected error checking batch service logs")
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to check service logs: {exc}",
+        ) from exc
 
 
 @app.get(

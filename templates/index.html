@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>GCP Services — Last Access Monitor</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232563eb'/%3E%3Ctext x='16' y='22' text-anchor='middle' fill='white' font-family='sans-serif' font-weight='700' font-size='18'%3EG%3C/text%3E%3C/svg%3E" />
   <style>
     :root {
       --bg: #f8fafc;
@@ -926,7 +927,8 @@
       recentlyUpdatedKeys: new Set(),
       warnings: [],
       streaming: false,
-      eventSource: null,
+      abortController: null,
+      runId: 0,
       timerId: null,
       startedAt: 0,
       openDrawerKey: null,
@@ -1415,9 +1417,9 @@
     }
 
     function stopStream(reason = null) {
-      if (state.eventSource) {
-        state.eventSource.close();
-        state.eventSource = null;
+      if (state.abortController) {
+        state.abortController.abort();
+        state.abortController = null;
       }
       state.streaming = false;
       clearInterval(state.timerId);
@@ -1430,8 +1432,65 @@
       renderTable();
     }
 
-    function startStream() {
+    function chunkArray(items, size) {
+      const chunks = [];
+      for (let i = 0; i < items.length; i += size) {
+        chunks.push(items.slice(i, i + size));
+      }
+      return chunks;
+    }
+
+    function toCheckLogInput(svc) {
+      return {
+        platform: svc.platform,
+        service_name: svc.service_name,
+        location: svc.location || null,
+        url: svc.url || null,
+        last_deployed_at: svc.last_deployed_at || null,
+      };
+    }
+
+    async function postJsonWithRetry(url, body, signal, maxAttempts = 2) {
+      let lastErr = null;
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        try {
+          const resp = await fetch(url, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+            signal,
+          });
+          if (resp.ok) {
+            return await resp.json();
+          }
+          let detail = `HTTP ${resp.status}`;
+          try {
+            const errJson = await resp.json();
+            if (errJson && errJson.detail) detail = errJson.detail;
+          } catch (_) {}
+          if (resp.status >= 500 && attempt < maxAttempts) {
+            await new Promise((r) => setTimeout(r, 1200 * attempt));
+            continue;
+          }
+          throw new Error(detail);
+        } catch (err) {
+          if (err && err.name === "AbortError") throw err;
+          lastErr = err;
+          if (attempt < maxAttempts) {
+            await new Promise((r) => setTimeout(r, 1200 * attempt));
+            continue;
+          }
+        }
+      }
+      throw lastErr || new Error("Failed to fetch batch logs from server.");
+    }
+
+    async function startStream() {
       stopStream();
+      const currentRunId = ++state.runId;
+      const controller = new AbortController();
+      state.abortController = controller;
+
       showError(null);
       state.servicesMap.clear();
       state.recentlyUpdatedKeys.clear();
@@ -1457,92 +1516,196 @@
         el.streamElapsed.textContent = `${secs}s elapsed`;
       }, 1000);
 
-      const url = `/api/v1/services/last-access/stream?${buildQueryParams(false).toString()}`;
-      const es = new EventSource(url);
-      state.eventSource = es;
+      try {
+        const discoverParams = buildQueryParams(false);
+        discoverParams.delete("sort_by");
+        const discoverUrl = `/api/v1/services/discover?${discoverParams.toString()}`;
+        const discResp = await fetch(discoverUrl, { signal: controller.signal });
+        if (!discResp.ok) {
+          let detail = `Failed to discover services (HTTP ${discResp.status})`;
+          try {
+            const errJson = await discResp.json();
+            if (errJson && errJson.detail) detail = errJson.detail;
+          } catch (_) {}
+          throw new Error(detail);
+        }
 
-      es.addEventListener("started", (evt) => {
-        const data = JSON.parse(evt.data);
-        state.projectId = data.project_id;
-        state.lookbackDays = data.lookback_days;
-        state.logScope = data.log_scope;
-        state.generatedAt = data.generated_at;
-        el.activeProjectPill.textContent = `project: ${data.project_id}`;
+        const discData = await discResp.json();
+        if (currentRunId !== state.runId) return;
+
+        state.projectId = discData.project_id;
+        state.lookbackDays = discData.lookback_days;
+        state.logScope = discData.log_scope;
+        state.generatedAt = discData.generated_at;
+        el.activeProjectPill.textContent = `project: ${discData.project_id}`;
         if (!el.projectInput.value.trim()) {
-          el.projectInput.value = data.project_id;
+          el.projectInput.value = discData.project_id;
         }
         updateCsvLink();
-      });
 
-      es.addEventListener("progress", (evt) => {
-        const data = JSON.parse(evt.data);
-        if (data.message) {
-          el.streamMsg.textContent = data.message;
+        for (const w of discData.warnings || []) {
+          if (w && !state.warnings.includes(w)) state.warnings.push(w);
         }
-      });
+        renderWarnings();
 
-      es.addEventListener("services_discovered", (evt) => {
-        const data = JSON.parse(evt.data);
-        for (const svc of data.services || []) {
+        const discoveredServices = discData.services || [];
+        for (const svc of discoveredServices) {
           const key = serviceKey(svc);
           if (!state.servicesMap.has(key)) {
             state.servicesMap.set(key, svc);
           }
         }
-        const regionText = data.region ? ` (${data.region})` : "";
-        el.streamMsg.textContent = `Discovered ${state.servicesMap.size} services${regionText} — pulling latest logs...`;
+        el.streamMsg.textContent = `Discovered ${state.servicesMap.size} services — pulling latest logs...`;
         updateKpisAndProgress();
         renderTable();
-      });
 
-      es.addEventListener("service_updated", (evt) => {
-        const data = JSON.parse(evt.data);
-        const updatedKeys = [];
-        for (const svc of data.services || []) {
-          const key = serviceKey(svc);
-          state.servicesMap.set(key, svc);
-          state.recentlyUpdatedKeys.add(key);
-          updatedKeys.push(key);
+        if (discoveredServices.length === 0) {
+          stopStream();
+          return;
         }
-        updateKpisAndProgress();
-        renderTable();
-        setTimeout(() => {
-          updatedKeys.forEach((k) => state.recentlyUpdatedKeys.delete(k));
-        }, 1200);
-      });
 
-      es.addEventListener("warning", (evt) => {
-        const data = JSON.parse(evt.data);
-        if (data.message && !state.warnings.includes(data.message)) {
-          state.warnings.push(data.message);
-          renderWarnings();
-        }
-      });
+        const cloudRunQueue = chunkArray(
+          discoveredServices.filter((s) => s.platform === "cloud_run").map(toCheckLogInput),
+          40
+        );
+        const appEngineQueue = chunkArray(
+          discoveredServices.filter((s) => s.platform === "app_engine").map(toCheckLogInput),
+          40
+        );
 
-      es.addEventListener("complete", (evt) => {
-        const data = JSON.parse(evt.data);
-        state.generatedAt = data.generated_at || state.generatedAt;
-        if (Array.isArray(data.warnings)) {
-          state.warnings = data.warnings;
-          renderWarnings();
-        }
-        updateKpisAndProgress();
-        stopStream();
-      });
+        const processPlatformQueue = async (platform, label, batches) => {
+          for (let idx = 0; idx < batches.length; idx++) {
+            let pending = batches[idx];
+            while (pending.length > 0) {
+              if (controller.signal.aborted || currentRunId !== state.runId) return;
+              el.streamMsg.textContent =
+                `Querying ${label} logs (batch ${idx + 1}/${batches.length}, ${pending.length} pending)...`;
 
-      es.addEventListener("error", (evt) => {
-        if (evt.data) {
-          try {
-            const data = JSON.parse(evt.data);
-            showError(data.detail || "Stream failed.");
-          } catch (_) {
-            showError("Failed to stream service logs from server.");
+              const stepData = await postJsonWithRetry(
+                "/api/v1/services/check-logs",
+                {
+                  project_id: state.projectId,
+                  platform,
+                  services: pending,
+                  lookback_days: state.lookbackDays,
+                  log_scope: state.logScope,
+                  include_latest_log: true,
+                  max_seconds: 10,
+                },
+                controller.signal
+              );
+
+              if (controller.signal.aborted || currentRunId !== state.runId) return;
+
+              const updatedKeys = [];
+              for (const svc of stepData.resolved || []) {
+                const key = serviceKey(svc);
+                state.servicesMap.set(key, svc);
+                state.recentlyUpdatedKeys.add(key);
+                updatedKeys.push(key);
+              }
+              for (const w of stepData.warnings || []) {
+                if (w && !state.warnings.includes(w)) state.warnings.push(w);
+              }
+              renderWarnings();
+              updateKpisAndProgress();
+              renderTable();
+
+              if (updatedKeys.length > 0) {
+                setTimeout(() => {
+                  updatedKeys.forEach((k) => state.recentlyUpdatedKeys.delete(k));
+                }, 1200);
+              }
+
+              if (stepData.done || !Array.isArray(stepData.remaining) || stepData.remaining.length === 0) {
+                pending = [];
+              } else {
+                pending = stepData.remaining.map(toCheckLogInput);
+              }
+            }
           }
-        } else if (state.streaming) {
-          showError("Lost connection to the server while streaming logs.");
-        }
+        };
+
+        await Promise.all([
+          processPlatformQueue("cloud_run", "Cloud Run", cloudRunQueue),
+          processPlatformQueue("app_engine", "App Engine", appEngineQueue),
+        ]);
+
+        if (currentRunId !== state.runId || controller.signal.aborted) return;
+        state.generatedAt = new Date().toISOString();
+        updateKpisAndProgress();
         stopStream();
-      });
+      } catch (err) {
+        if (err && err.name === "AbortError") return;
+        if (currentRunId !== state.runId) return;
+        showError(err && err.message ? err.message : "Failed to load service logs from server.");
+        stopStream();
+      }
+    }
+
+    function escapeCsvCell(val) {
+      const s = val == null ? "" : String(val);
+      if (/[",\r\n]/.test(s)) {
+        return `"${s.replace(/"/g, '""')}"`;
+      }
+      return s;
+    }
+
+    function exportLoadedCsv(event) {
+      if (state.servicesMap.size === 0 || state.streaming) {
+        return; // Fall back to server CSV export link
+      }
+      event.preventDefault();
+      const sorted = sortServicesClient(Array.from(state.servicesMap.values()));
+      const headers = [
+        "project_id",
+        "platform",
+        "service_name",
+        "location",
+        "last_access_date",
+        "last_access_timestamp",
+        "days_since_last_access",
+        "url",
+        "last_deployed_at",
+        "latest_http_method",
+        "latest_http_status",
+        "latest_request_url",
+        "revision_or_version",
+        "log_fetch_error",
+      ];
+      const lines = [headers.join(",")];
+      for (const item of sorted) {
+        const latest = item.latest_log || null;
+        lines.push(
+          [
+            state.projectId || "",
+            item.platform || "",
+            item.service_name || "",
+            item.location || "",
+            item.last_access_date || "",
+            item.last_access_timestamp || "",
+            item.days_since_last_access == null ? "" : item.days_since_last_access,
+            item.url || "",
+            item.last_deployed_at || "",
+            latest && latest.http_method ? latest.http_method : "",
+            latest && latest.http_status != null ? latest.http_status : "",
+            latest && latest.request_url ? latest.request_url : "",
+            latest && latest.revision_or_version ? latest.revision_or_version : "",
+            item.log_fetch_error || "",
+          ]
+            .map(escapeCsvCell)
+            .join(",")
+        );
+      }
+      const blob = new Blob([lines.join("\r\n") + "\r\n"], { type: "text/csv;charset=utf-8" });
+      const blobUrl = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = blobUrl;
+      link.download = `${state.projectId || "gcp"}_services_last_access.csv`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
     }
 
     async function init() {
@@ -1567,6 +1730,7 @@
 
     el.refreshBtn.addEventListener("click", startStream);
     el.stopBtn.addEventListener("click", () => stopStream("Stopped by user"));
+    el.csvBtn.addEventListener("click", exportLoadedCsv);
     el.lookbackSelect.addEventListener("change", startStream);
     el.logScopeSelect.addEventListener("change", startStream);
     el.projectInput.addEventListener("keydown", (e) => {
