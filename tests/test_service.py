@@ -1,0 +1,708 @@
+"""Unit tests for gcp_service (and optional FastAPI endpoint tests when FastAPI is installed)."""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+import os
+import py_compile
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from config import AppConfig, ConfigLoadError, load_config
+from gcp_service import (
+    AuthenticationError,
+    ConfigurationError,
+    DiscoveredService,
+    GCPLogAccessAnalyzer,
+    LogScope,
+    Platform,
+    SortOrder,
+    build_batch_log_filter,
+    build_log_filter,
+    extract_latest_log_summary,
+    load_gcp_credentials,
+    parse_cloud_run_service_name,
+    parse_regions_input,
+    render_report_csv,
+    resolve_project_id,
+    validate_project_id,
+)
+
+
+class _InvalidArgument(Exception):
+    code = 400
+
+
+class _ResourceExhausted(Exception):
+    code = 429
+
+
+class _PermissionDenied(Exception):
+    code = 403
+
+
+class _FakePager(list):
+    def __init__(self, items, unreachable=None):
+        super().__init__(items)
+        self.unreachable = unreachable or []
+
+
+class _FakeRunClient:
+    def __init__(self, by_parent: dict[str, list], reject_wildcard: bool = False):
+        self.by_parent = by_parent
+        self.reject_wildcard = reject_wildcard
+        self.calls: list[str] = []
+
+    def list_services(self, request: dict):
+        parent = request["parent"]
+        self.calls.append(parent)
+        if self.reject_wildcard and parent.endswith("/locations/-"):
+            raise _InvalidArgument("Wildcard '-' location is not supported.")
+        return _FakePager(self.by_parent.get(parent, []))
+
+
+class _FakeAppEngineServicesClient:
+    def __init__(self, services: list | None = None, error: Exception | None = None):
+        self.services = services or []
+        self.error = error
+
+    def list_services(self, request: dict):
+        if self.error:
+            raise self.error
+        return list(self.services)
+
+
+class _FakeAppEngineAppsClient:
+    def __init__(self, location_id: str = "us-central", default_hostname: str = "demo-proj.uc.r.appspot.com"):
+        self.location_id = location_id
+        self.default_hostname = default_hostname
+
+    def get_application(self, request: dict):
+        return SimpleNamespace(
+            location_id=self.location_id,
+            default_hostname=self.default_hostname,
+        )
+
+
+class _FakeLoggingClient:
+    def __init__(self, entries_by_service: dict[str, list], fail_once_for: set[str] | None = None):
+        self.entries_by_service = entries_by_service
+        self.fail_once_for = set(fail_once_for or ())
+        self.seen_filters: list[str] = []
+
+    def list_entries(self, *, filter_: str, order_by: str, page_size: int, max_results: int, page_token=None):
+        assert order_by == "timestamp desc"
+        assert page_size >= 1
+        assert max_results == page_size
+        self.seen_filters.append(filter_)
+
+        for svc_name in list(self.fail_once_for):
+            if f'"{svc_name}"' in filter_:
+                self.fail_once_for.remove(svc_name)
+                raise _ResourceExhausted("Quota exceeded")
+
+        matched: list = []
+        for svc_name, entries in self.entries_by_service.items():
+            if f'service_name="{svc_name}"' in filter_ or f'module_id="{svc_name}"' in filter_:
+                for entry in entries:
+                    labels = getattr(getattr(entry, "resource", None), "labels", None) or {}
+                    loc = labels.get("location")
+                    if 'resource.type="cloud_run_revision"' in filter_ and loc:
+                        if f'resource.labels.location="{loc}"' not in filter_:
+                            continue
+                    matched.append(entry)
+        matched.sort(key=lambda e: e.timestamp, reverse=True)
+        return iter(matched[:max_results])
+
+
+class ValidationAndFilterTests(unittest.TestCase):
+    def test_validate_project_id(self):
+        self.assertEqual(validate_project_id(" my-prod-proj-1 "), "my-prod-proj-1")
+        with self.assertRaises(ConfigurationError):
+            validate_project_id("INVALID_PROJECT")
+        with self.assertRaises(ConfigurationError):
+            validate_project_id("short")
+
+    def test_parse_regions_input(self):
+        self.assertEqual(
+            parse_regions_input(["us-central1,europe-west1", "us-central1"]),
+            ["us-central1", "europe-west1"],
+        )
+        self.assertIsNone(parse_regions_input(None))
+        with self.assertRaises(ConfigurationError):
+            parse_regions_input("bad_region!")
+
+    def test_parse_cloud_run_service_name(self):
+        loc, svc = parse_cloud_run_service_name(
+            "projects/demo-proj/locations/europe-west1/services/orders-api"
+        )
+        self.assertEqual(loc, "europe-west1")
+        self.assertEqual(svc, "orders-api")
+
+    def test_build_log_filter_cloud_run_requests_and_all(self):
+        svc = DiscoveredService(
+            platform=Platform.CLOUD_RUN,
+            service_name='billing"api',
+            location="us-central1",
+        )
+        cutoff = datetime(2026, 11, 8, 12, 0, 0, tzinfo=timezone.utc)
+
+        req_filter = build_log_filter("demo-proj", svc, cutoff, LogScope.REQUESTS)
+        self.assertIn('resource.type="cloud_run_revision"', req_filter)
+        self.assertIn('resource.labels.service_name="billing\\"api"', req_filter)
+        self.assertIn('resource.labels.location="us-central1"', req_filter)
+        self.assertIn('logName="projects/demo-proj/logs/run.googleapis.com%2Frequests"', req_filter)
+        self.assertIn('timestamp >= "2026-11-08T12:00:00.000000Z"', req_filter)
+
+        all_filter = build_log_filter("demo-proj", svc, cutoff, LogScope.ALL)
+        self.assertNotIn("logName=", all_filter)
+
+    def test_build_log_filter_app_engine(self):
+        svc = DiscoveredService(platform=Platform.APP_ENGINE, service_name="default")
+        cutoff = datetime(2026, 11, 8, 12, 0, 0, tzinfo=timezone.utc)
+
+        req_filter = build_log_filter("demo-proj", svc, cutoff, LogScope.REQUESTS)
+        self.assertIn('resource.type="gae_app"', req_filter)
+        self.assertIn('resource.labels.module_id="default"', req_filter)
+        self.assertIn("appengine.googleapis.com%2Frequest_log", req_filter)
+        self.assertIn("appengine.googleapis.com%2Fnginx.request", req_filter)
+
+    def test_extract_latest_log_summary_cloud_run_and_app_engine_standard(self):
+        cr_entry = SimpleNamespace(
+            timestamp=datetime(2026, 12, 8, 16, 45, 0, tzinfo=timezone.utc),
+            log_name="projects/demo-proj/logs/run.googleapis.com%2Frequests",
+            severity="INFO",
+            http_request={
+                "requestMethod": "GET",
+                "status": 200,
+                "requestUrl": "https://billing.run.app/health",
+            },
+            payload=None,
+            resource=SimpleNamespace(labels={"revision_name": "billing-00005"}),
+        )
+        cr_summary = extract_latest_log_summary(cr_entry, Platform.CLOUD_RUN)
+        assert cr_summary is not None
+        self.assertEqual(cr_summary.http_method, "GET")
+        self.assertEqual(cr_summary.http_status, 200)
+        self.assertEqual(cr_summary.revision_or_version, "billing-00005")
+
+        gae_entry = SimpleNamespace(
+            timestamp=datetime(2026, 12, 4, 9, 15, 0, tzinfo=timezone.utc),
+            log_name="projects/demo-proj/logs/appengine.googleapis.com%2Frequest_log",
+            severity="INFO",
+            http_request=None,
+            payload={
+                "method": "POST",
+                "status": 201,
+                "host": "demo-proj.uc.r.appspot.com",
+                "resource": "/tasks/run",
+                "versionId": "20261201t090000",
+            },
+            resource=SimpleNamespace(labels={"module_id": "default"}),
+        )
+        gae_summary = extract_latest_log_summary(gae_entry, Platform.APP_ENGINE)
+        assert gae_summary is not None
+        self.assertEqual(gae_summary.http_method, "POST")
+        self.assertEqual(gae_summary.http_status, 201)
+        self.assertEqual(gae_summary.request_url, "https://demo-proj.uc.r.appspot.com/tasks/run")
+        self.assertEqual(gae_summary.revision_or_version, "20261201t090000")
+
+
+class AnalyzerEndToEndTests(unittest.TestCase):
+    def setUp(self):
+        self.fixed_now = datetime(2026, 12, 8, 18, 0, 0, tzinfo=timezone.utc)
+
+    def test_combined_cloud_run_and_app_engine_report_and_csv(self):
+        run_client = _FakeRunClient(
+            by_parent={
+                "projects/demo-proj/locations/-": [
+                    SimpleNamespace(
+                        name="projects/demo-proj/locations/us-central1/services/billing-api",
+                        uri="https://billing-api-uc.a.run.app",
+                        update_time=datetime(2026, 11, 20, 10, 0, 0, tzinfo=timezone.utc),
+                    ),
+                    SimpleNamespace(
+                        name="projects/demo-proj/locations/europe-west1/services/idle-worker",
+                        uri="https://idle-worker-ew.a.run.app",
+                        update_time=datetime(2026, 9, 1, 10, 0, 0, tzinfo=timezone.utc),
+                    ),
+                ]
+            }
+        )
+        ae_services_client = _FakeAppEngineServicesClient(
+            services=[
+                SimpleNamespace(id="default", name="apps/demo-proj/services/default"),
+                SimpleNamespace(id="admin", name="apps/demo-proj/services/admin"),
+            ]
+        )
+        ae_apps_client = _FakeAppEngineAppsClient()
+        logging_client = _FakeLoggingClient(
+            entries_by_service={
+                "billing-api": [
+                    SimpleNamespace(
+                        timestamp=datetime(2026, 12, 8, 16, 0, 0, tzinfo=timezone.utc),
+                        log_name="projects/demo-proj/logs/run.googleapis.com%2Frequests",
+                        severity="INFO",
+                        http_request={"requestMethod": "GET", "status": 200, "requestUrl": "/invoices"},
+                        payload=None,
+                        resource=SimpleNamespace(
+                            labels={
+                                "service_name": "billing-api",
+                                "location": "us-central1",
+                                "revision_name": "billing-api-00012",
+                            }
+                        ),
+                    )
+                ],
+                "default": [
+                    SimpleNamespace(
+                        timestamp=datetime(2026, 12, 4, 18, 0, 0, tzinfo=timezone.utc),
+                        log_name="projects/demo-proj/logs/appengine.googleapis.com%2Frequest_log",
+                        severity="INFO",
+                        http_request=None,
+                        payload={"method": "POST", "status": 204, "resource": "/hook"},
+                        resource=SimpleNamespace(labels={"module_id": "default", "version_id": "v12"}),
+                    )
+                ],
+                "admin": [
+                    SimpleNamespace(
+                        timestamp=datetime(2026, 11, 28, 18, 0, 0, tzinfo=timezone.utc),
+                        log_name="projects/demo-proj/logs/appengine.googleapis.com%2Fnginx.request",
+                        severity="INFO",
+                        http_request={"requestMethod": "GET", "status": 200, "requestUrl": "/admin"},
+                        payload=None,
+                        resource=SimpleNamespace(labels={"module_id": "admin", "version_id": "v3"}),
+                    )
+                ],
+            },
+            fail_once_for={"billing-api"},
+        )
+
+        analyzer = GCPLogAccessAnalyzer(
+            config=AppConfig(project_id="demo-proj"),
+            run_client=run_client,
+            appengine_services_client=ae_services_client,
+            appengine_apps_client=ae_apps_client,
+            logging_client=logging_client,
+            logging_min_interval_seconds=0.0,
+            now_fn=lambda: self.fixed_now,
+            sleep_fn=lambda _: None,
+        )
+
+        report = analyzer.get_services_last_access(
+            project_id="demo-proj",
+            lookback_days=30,
+            sort_by=SortOrder.LAST_ACCESS_DESC,
+        )
+
+        self.assertEqual(report.summary.total_services, 4)
+        self.assertEqual(report.summary.cloud_run_services, 2)
+        self.assertEqual(report.summary.app_engine_services, 2)
+        self.assertEqual(report.summary.services_with_recent_access, 3)
+        self.assertEqual(report.summary.services_without_recent_access, 1)
+        self.assertEqual(report.warnings, [])
+
+        # Order: billing-api (Dec 8), default (Dec 4), admin (Nov 28), idle-worker (None)
+        self.assertEqual(
+            [s.service_name for s in report.services],
+            ["billing-api", "default", "admin", "idle-worker"],
+        )
+        self.assertEqual(report.services[0].last_access_date, "2026-12-08")
+        self.assertEqual(report.services[0].days_since_last_access, 0)
+        self.assertEqual(report.services[1].url, "https://demo-proj.uc.r.appspot.com")
+        self.assertEqual(report.services[1].days_since_last_access, 4)
+        self.assertEqual(report.services[2].url, "https://admin-dot-demo-proj.uc.r.appspot.com")
+        self.assertIsNone(report.services[3].last_access_date)
+
+        # Verify ascending sort puts stale/never-accessed services first
+        asc_report = analyzer.get_services_last_access(
+            project_id="demo-proj",
+            lookback_days=30,
+            sort_by=SortOrder.LAST_ACCESS_ASC,
+        )
+        self.assertEqual(
+            [s.service_name for s in asc_report.services],
+            ["idle-worker", "admin", "default", "billing-api"],
+        )
+
+        # Verify CSV export
+        csv_text = render_report_csv(report)
+        rows = list(csv.DictReader(io.StringIO(csv_text)))
+        self.assertEqual(len(rows), 4)
+        self.assertEqual(rows[0]["service_name"], "billing-api")
+        self.assertEqual(rows[0]["last_access_date"], "2026-12-08")
+        self.assertEqual(rows[3]["service_name"], "idle-worker")
+        self.assertEqual(rows[3]["last_access_date"], "")
+
+    def test_cloud_run_wildcard_fallback_and_partial_app_engine_error(self):
+        run_client = _FakeRunClient(
+            by_parent={
+                "projects/demo-proj/locations/us-central1": [
+                    SimpleNamespace(
+                        name="projects/demo-proj/locations/us-central1/services/web-frontend",
+                        uri="https://web-frontend-uc.a.run.app",
+                        update_time=None,
+                    )
+                ]
+            },
+            reject_wildcard=True,
+        )
+        ae_services_client = _FakeAppEngineServicesClient(
+            error=_PermissionDenied("App Engine Admin API disabled")
+        )
+        logging_client = _FakeLoggingClient(entries_by_service={})
+
+        analyzer = GCPLogAccessAnalyzer(
+            config=AppConfig(project_id="demo-proj"),
+            run_client=run_client,
+            appengine_services_client=ae_services_client,
+            appengine_apps_client=_FakeAppEngineAppsClient(),
+            logging_client=logging_client,
+            logging_min_interval_seconds=0.0,
+            now_fn=lambda: self.fixed_now,
+            sleep_fn=lambda _: None,
+        )
+        # Override dynamic region discovery so test stays completely offline/deterministic.
+        analyzer._discover_cloud_run_regions_dynamic = lambda _proj: ["us-central1", "europe-west1"]
+
+        report = analyzer.get_services_last_access(project_id="demo-proj")
+
+        self.assertEqual(report.summary.total_services, 1)
+        self.assertEqual(report.services[0].service_name, "web-frontend")
+        self.assertEqual(report.services[0].location, "us-central1")
+        self.assertEqual(len(report.warnings), 1)
+        self.assertIn("App Engine", report.warnings[0])
+
+    def test_app_py_compiles_cleanly(self):
+        app_path = Path(__file__).resolve().parent.parent / "app.py"
+        py_compile.compile(str(app_path), doraise=True)
+
+    def test_dashboard_html_and_config_summary_never_exposes_credentials(self):
+        import asyncio
+        import app as fastapi_app
+
+        html_resp = asyncio.run(fastapi_app.dashboard())
+        self.assertEqual(html_resp.status_code, 200)
+        self.assertIn(b"GCP Services", html_resp.body)
+        self.assertIn(b"/api/v1/services/last-access/stream", html_resp.body)
+        self.assertIn(b"EventSource", html_resp.body)
+
+        summary = asyncio.run(fastapi_app.config_summary())
+        self.assertIn("project_id", summary)
+        self.assertNotIn("google_application_credentials", summary)
+
+    def test_stream_services_last_access_emits_incremental_events(self):
+        run_client = _FakeRunClient(
+            by_parent={
+                "projects/demo-proj/locations/-": [
+                    SimpleNamespace(
+                        name="projects/demo-proj/locations/us-central1/services/svc-fast",
+                        uri="https://svc-fast.run.app",
+                        update_time=None,
+                    ),
+                    SimpleNamespace(
+                        name="projects/demo-proj/locations/us-central1/services/svc-idle",
+                        uri="https://svc-idle.run.app",
+                        update_time=None,
+                    ),
+                ]
+            }
+        )
+        logging_client = _FakeLoggingClient(
+            entries_by_service={
+                "svc-fast": [
+                    SimpleNamespace(
+                        timestamp=datetime(2026, 12, 8, 17, 0, 0, tzinfo=timezone.utc),
+                        log_name="projects/demo-proj/logs/run.googleapis.com%2Frequests",
+                        severity="INFO",
+                        http_request={"requestMethod": "GET", "status": 200},
+                        payload=None,
+                        resource=SimpleNamespace(
+                            labels={"service_name": "svc-fast", "location": "us-central1"}
+                        ),
+                    )
+                ]
+            }
+        )
+
+        analyzer = GCPLogAccessAnalyzer(
+            config=AppConfig(project_id="demo-proj"),
+            run_client=run_client,
+            appengine_services_client=_FakeAppEngineServicesClient(services=[]),
+            appengine_apps_client=_FakeAppEngineAppsClient(),
+            logging_client=logging_client,
+            logging_min_interval_seconds=0.0,
+            now_fn=lambda: self.fixed_now,
+            sleep_fn=lambda _: None,
+        )
+
+        events: list[tuple[str, dict]] = []
+        report = analyzer.stream_services_last_access(
+            project_id="demo-proj",
+            platforms=[Platform.CLOUD_RUN],
+            emit=lambda name, payload: events.append((name, payload)),
+        )
+
+        event_names = [name for name, _ in events]
+        self.assertEqual(event_names[0], "started")
+        self.assertIn("services_discovered", event_names)
+        self.assertIn("service_updated", event_names)
+        self.assertEqual(event_names[-1], "complete")
+
+        # Discovered services arrive as status="pending" before logs are checked
+        discovered_evts = [p for n, p in events if n == "services_discovered"]
+        self.assertEqual(len(discovered_evts[0]["services"]), 2)
+        self.assertTrue(all(s["status"] == "pending" for s in discovered_evts[0]["services"]))
+
+        # Incremental updates emit svc-fast (resolved) and svc-idle (confirmed no access)
+        updated_services = [
+            svc
+            for name, payload in events
+            if name == "service_updated"
+            for svc in payload["services"]
+        ]
+        by_name = {s["service_name"]: s for s in updated_services}
+        self.assertEqual(by_name["svc-fast"]["last_access_date"], "2026-12-08")
+        self.assertEqual(by_name["svc-fast"]["status"], "checked")
+        self.assertIsNone(by_name["svc-idle"]["last_access_date"])
+        self.assertEqual(by_name["svc-idle"]["status"], "checked")
+        self.assertEqual(report.summary.total_services, 2)
+
+    def test_batched_exclusion_sweep_handles_noisy_service_and_multi_region(self):
+        # Noisy service fills page 1 (page_size=2); Round 2 excludes it and immediately
+        # resolves the quieter service and multi-region same-name service!
+        run_client = _FakeRunClient(
+            by_parent={
+                "projects/demo-proj/locations/-": [
+                    SimpleNamespace(
+                        name="projects/demo-proj/locations/us-central1/services/noisy-api",
+                        uri="https://noisy-uc.a.run.app",
+                        update_time=None,
+                    ),
+                    SimpleNamespace(
+                        name="projects/demo-proj/locations/us-central1/services/quiet-api",
+                        uri="https://quiet-uc.a.run.app",
+                        update_time=None,
+                    ),
+                    SimpleNamespace(
+                        name="projects/demo-proj/locations/europe-west1/services/quiet-api",
+                        uri="https://quiet-ew.a.run.app",
+                        update_time=None,
+                    ),
+                ]
+            }
+        )
+        logging_client = _FakeLoggingClient(
+            entries_by_service={
+                "noisy-api": [
+                    SimpleNamespace(
+                        timestamp=datetime(2026, 12, 8, 17, 59, 0, tzinfo=timezone.utc),
+                        log_name="projects/demo-proj/logs/run.googleapis.com%2Frequests",
+                        severity="INFO",
+                        http_request={"requestMethod": "GET", "status": 200},
+                        payload=None,
+                        resource=SimpleNamespace(
+                            labels={"service_name": "noisy-api", "location": "us-central1"}
+                        ),
+                    ),
+                    SimpleNamespace(
+                        timestamp=datetime(2026, 12, 8, 17, 58, 0, tzinfo=timezone.utc),
+                        log_name="projects/demo-proj/logs/run.googleapis.com%2Frequests",
+                        severity="INFO",
+                        http_request={"requestMethod": "GET", "status": 200},
+                        payload=None,
+                        resource=SimpleNamespace(
+                            labels={"service_name": "noisy-api", "location": "us-central1"}
+                        ),
+                    ),
+                ],
+                "quiet-api": [
+                    SimpleNamespace(
+                        timestamp=datetime(2026, 12, 1, 10, 0, 0, tzinfo=timezone.utc),
+                        log_name="projects/demo-proj/logs/run.googleapis.com%2Frequests",
+                        severity="INFO",
+                        http_request={"requestMethod": "POST", "status": 201},
+                        payload=None,
+                        resource=SimpleNamespace(
+                            labels={"service_name": "quiet-api", "location": "us-central1"}
+                        ),
+                    ),
+                    SimpleNamespace(
+                        timestamp=datetime(2026, 11, 20, 8, 0, 0, tzinfo=timezone.utc),
+                        log_name="projects/demo-proj/logs/run.googleapis.com%2Frequests",
+                        severity="INFO",
+                        http_request={"requestMethod": "GET", "status": 200},
+                        payload=None,
+                        resource=SimpleNamespace(
+                            labels={"service_name": "quiet-api", "location": "europe-west1"}
+                        ),
+                    ),
+                ],
+            }
+        )
+
+        analyzer = GCPLogAccessAnalyzer(
+            config=AppConfig(project_id="demo-proj"),
+            run_client=run_client,
+            appengine_services_client=_FakeAppEngineServicesClient(services=[]),
+            appengine_apps_client=_FakeAppEngineAppsClient(),
+            logging_client=logging_client,
+            logging_page_size=2,
+            logging_min_interval_seconds=0.0,
+            now_fn=lambda: self.fixed_now,
+            sleep_fn=lambda _: None,
+        )
+
+        report = analyzer.get_services_last_access(
+            project_id="demo-proj",
+            platforms=[Platform.CLOUD_RUN],
+        )
+
+        # Round 1 saw only noisy-api (2 entries); Round 2 excluded noisy-api and resolved both quiet-api regions!
+        self.assertEqual(len(logging_client.seen_filters), 2)
+        self.assertIn('service_name="noisy-api"', logging_client.seen_filters[0])
+        self.assertNotIn('service_name="noisy-api"', logging_client.seen_filters[1])
+
+        by_loc_name = {(s.location, s.service_name): s for s in report.services}
+        self.assertEqual(by_loc_name[("us-central1", "noisy-api")].last_access_date, "2026-12-08")
+        self.assertEqual(by_loc_name[("us-central1", "quiet-api")].last_access_date, "2026-12-01")
+        self.assertEqual(by_loc_name[("europe-west1", "quiet-api")].last_access_date, "2026-11-20")
+
+    def test_build_batch_log_filter_groups_by_location(self):
+        cutoff = datetime(2026, 11, 8, 12, 0, 0, tzinfo=timezone.utc)
+        cr_filter = build_batch_log_filter(
+            "demo-proj",
+            Platform.CLOUD_RUN,
+            [
+                DiscoveredService(Platform.CLOUD_RUN, "svc-a", "us-central1"),
+                DiscoveredService(Platform.CLOUD_RUN, "svc-b", "us-central1"),
+                DiscoveredService(Platform.CLOUD_RUN, "svc-c", "europe-west1"),
+            ],
+            cutoff,
+        )
+        self.assertIn('resource.labels.location="us-central1"', cr_filter)
+        self.assertIn('resource.labels.service_name="svc-a" OR resource.labels.service_name="svc-b"', cr_filter)
+        self.assertIn('resource.labels.location="europe-west1"', cr_filter)
+
+        ae_filter = build_batch_log_filter(
+            "demo-proj",
+            Platform.APP_ENGINE,
+            [
+                DiscoveredService(Platform.APP_ENGINE, "default"),
+                DiscoveredService(Platform.APP_ENGINE, "worker"),
+            ],
+            cutoff,
+        )
+        self.assertIn('resource.type="gae_app"', ae_filter)
+        self.assertIn('(resource.labels.module_id="default" OR resource.labels.module_id="worker")', ae_filter)
+
+
+class ConfigLoaderTests(unittest.TestCase):
+    def test_load_config_from_json_and_resolve_relative_credentials(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            cred_file = tmp_path / "keys" / "sa.json"
+            cred_file.parent.mkdir(parents=True, exist_ok=True)
+            cred_file.write_text("{}", encoding="utf-8")
+
+            cfg_file = tmp_path / "config.json"
+            cfg_file.write_text(
+                json.dumps(
+                    {
+                        "google_application_credentials": "keys/sa.json",
+                        "project_id": "pitchhubsmes",
+                        "cloud_run_regions": ["us-central1", "asia-south1"],
+                        "default_lookback_days": 45,
+                        "log_fetch_max_concurrency": 3,
+                        "log_level": "debug",
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            cfg = load_config(cfg_file)
+            self.assertEqual(cfg.project_id, "pitchhubsmes")
+            self.assertEqual(cfg.google_application_credentials, str(cred_file.resolve()))
+            self.assertEqual(cfg.cloud_run_regions, ["us-central1", "asia-south1"])
+            self.assertEqual(cfg.default_lookback_days, 45)
+            self.assertEqual(cfg.log_fetch_max_concurrency, 3)
+            self.assertEqual(cfg.log_level, "DEBUG")
+            self.assertEqual(resolve_project_id(config=cfg), "pitchhubsmes")
+
+    def test_missing_explicit_config_or_invalid_json_raises(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            missing_cfg = Path(tmpdir) / "does-not-exist.json"
+            with self.assertRaises(ConfigLoadError):
+                load_config(missing_cfg)
+
+            bad_cfg = Path(tmpdir) / "bad.json"
+            bad_cfg.write_text("{not valid json", encoding="utf-8")
+            with self.assertRaises(ConfigLoadError):
+                load_config(bad_cfg)
+
+    def test_missing_credentials_file_raises_authentication_error(self):
+        with self.assertRaises(AuthenticationError):
+            load_gcp_credentials("/nonexistent/path/to/service-account.json")
+
+    def test_analyzer_uses_project_id_and_regions_from_config(self):
+        cfg = AppConfig(
+            project_id="pitchhubsmes",
+            google_application_credentials=None,
+            cloud_run_regions=["us-central1"],
+        )
+        run_client = _FakeRunClient(
+            by_parent={
+                "projects/pitchhubsmes/locations/us-central1": [
+                    SimpleNamespace(
+                        name="projects/pitchhubsmes/locations/us-central1/services/api",
+                        uri="https://api-uc.a.run.app",
+                        update_time=None,
+                    )
+                ]
+            }
+        )
+        analyzer = GCPLogAccessAnalyzer(
+            config=cfg,
+            run_client=run_client,
+            appengine_services_client=_FakeAppEngineServicesClient(services=[]),
+            appengine_apps_client=_FakeAppEngineAppsClient(),
+            logging_client=_FakeLoggingClient(entries_by_service={}),
+            now_fn=lambda: datetime(2026, 12, 9, 10, 0, 0, tzinfo=timezone.utc),
+            sleep_fn=lambda _: None,
+        )
+
+        # No project_id or regions passed directly — both should come from AppConfig
+        report = analyzer.get_services_last_access()
+        self.assertEqual(report.project_id, "pitchhubsmes")
+        self.assertEqual(run_client.calls, ["projects/pitchhubsmes/locations/us-central1"])
+        self.assertEqual(report.summary.total_services, 1)
+
+    def test_gitignore_includes_config_json(self):
+        gitignore = (Path(__file__).resolve().parent.parent / ".gitignore").read_text(encoding="utf-8")
+        self.assertIn("config.json", gitignore.splitlines())
+
+    def test_config_env_fallback_when_fields_blank(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_file = Path(tmpdir) / "config.json"
+            cfg_file.write_text(
+                json.dumps({"google_application_credentials": "", "project_id": ""}),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(
+                os.environ,
+                {"GOOGLE_CLOUD_PROJECT": "env-fallback-proj"},
+                clear=False,
+            ):
+                cfg = load_config(cfg_file)
+                self.assertEqual(cfg.project_id, "env-fallback-proj")
+                self.assertIsNone(cfg.google_application_credentials)
+
+
+if __name__ == "__main__":
+    unittest.main()

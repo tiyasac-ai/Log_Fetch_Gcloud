@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+config.json
+credentials/
+GCloud/
+.pytest_cache/
+.DS_Store
+*.log
+*.zip

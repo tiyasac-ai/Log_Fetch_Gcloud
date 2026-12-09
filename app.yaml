@@ -1,0 +1,22 @@
+runtime: python312
+service: log-access-monitor
+service_account: 893379612030-compute@developer.gserviceaccount.com
+instance_class: F2
+
+entrypoint: uvicorn app:app --host 0.0.0.0 --port $PORT
+
+automatic_scaling:
+  min_instances: 0
+  max_instances: 4
+
+handlers:
+  - url: /.*
+    script: auto
+    secure: always
+
+env_variables:
+  DEFAULT_LOOKBACK_DAYS: "30"
+  LOG_FETCH_MAX_CONCURRENCY: "5"
+  # App Engine automatically sets GOOGLE_CLOUD_PROJECT at runtime.
+  # Optional: restrict Cloud Run region scanning for faster responses:
+  # CLOUD_RUN_REGIONS: "us-central1,europe-west1"

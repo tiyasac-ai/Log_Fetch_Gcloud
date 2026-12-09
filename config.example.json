@@ -1,0 +1,8 @@
+{
+  "google_application_credentials": "/path/to/your-service-account-key.json",
+  "project_id": "your-gcp-project-id",
+  "cloud_run_regions": [],
+  "default_lookback_days": 30,
+  "log_fetch_max_concurrency": 5,
+  "log_level": "INFO"
+}

@@ -1,0 +1,1620 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GCP Services — Last Access Monitor</title>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --surface-subtle: #f1f5f9;
+      --border: #e2e8f0;
+      --border-strong: #cbd5e1;
+      --text: #0f172a;
+      --text-secondary: #475569;
+      --text-muted: #64748b;
+      --primary: #2563eb;
+      --primary-hover: #1d4ed8;
+      --primary-soft: #eff6ff;
+      --cr-bg: #dbeafe;
+      --cr-text: #1d4ed8;
+      --ae-bg: #d1fae5;
+      --ae-text: #047857;
+      --ok-bg: #dcfce7;
+      --ok-text: #15803d;
+      --warn-bg: #fef3c7;
+      --warn-text: #b45309;
+      --err-bg: #fee2e2;
+      --err-text: #b91c1c;
+      --idle-bg: #f1f5f9;
+      --idle-text: #475569;
+      --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+      --shadow-md: 0 4px 12px rgba(15, 23, 42, 0.08);
+      --shadow-lg: 0 20px 40px rgba(15, 23, 42, 0.16);
+      --radius: 12px;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Helvetica, Arial, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .topbar {
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      position: sticky;
+      top: 0;
+      z-index: 20;
+    }
+
+    .topbar-inner {
+      max-width: 1320px;
+      margin: 0 auto;
+      padding: 16px 24px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .brand-icon {
+      width: 40px;
+      height: 40px;
+      border-radius: 10px;
+      background: linear-gradient(135deg, #2563eb, #0ea5e9);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: #fff;
+      font-weight: 700;
+      font-size: 18px;
+      box-shadow: 0 4px 10px rgba(37, 99, 235, 0.25);
+      flex-shrink: 0;
+    }
+
+    .brand h1 {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+
+    .brand-sub {
+      font-size: 13px;
+      color: var(--text-muted);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .project-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 2px 9px;
+      border-radius: 999px;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      color: var(--text-secondary);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 12px;
+      font-weight: 600;
+    }
+
+    .topbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 8px 14px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      text-decoration: none;
+      transition: background 0.15s, border-color 0.15s, transform 0.08s;
+    }
+
+    .btn:hover:not(:disabled) {
+      background: var(--surface-subtle);
+      border-color: var(--border-strong);
+    }
+
+    .btn:active:not(:disabled) { transform: translateY(1px); }
+
+    .btn:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+
+    .btn-primary {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: #fff;
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      background: var(--primary-hover);
+      border-color: var(--primary-hover);
+    }
+
+    .btn-danger-outline {
+      color: var(--err-text);
+      border-color: #fecaca;
+      background: #fff5f5;
+    }
+
+    .btn-danger-outline:hover:not(:disabled) {
+      background: var(--err-bg);
+      border-color: #fca5a5;
+    }
+
+    .container {
+      max-width: 1320px;
+      margin: 0 auto;
+      padding: 24px;
+    }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      gap: 14px;
+      margin-bottom: 20px;
+    }
+
+    .kpi-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px 18px;
+      box-shadow: var(--shadow-sm);
+      cursor: pointer;
+      transition: border-color 0.15s, box-shadow 0.15s, transform 0.1s;
+    }
+
+    .kpi-card:hover {
+      border-color: var(--primary);
+      box-shadow: var(--shadow-md);
+      transform: translateY(-1px);
+    }
+
+    .kpi-card.active {
+      border-color: var(--primary);
+      background: var(--primary-soft);
+    }
+
+    .kpi-label {
+      font-size: 12px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-muted);
+      margin-bottom: 6px;
+    }
+
+    .kpi-value {
+      font-size: 28px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      line-height: 1.15;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .kpi-hint {
+      font-size: 12px;
+      color: var(--text-muted);
+      margin-top: 4px;
+    }
+
+    .controls-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px 18px;
+      margin-bottom: 16px;
+      box-shadow: var(--shadow-sm);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      align-items: flex-end;
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      min-width: 140px;
+    }
+
+    .field.grow { flex: 1 1 220px; }
+
+    .field label {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-muted);
+    }
+
+    .field input,
+    .field select {
+      height: 36px;
+      padding: 0 11px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font-size: 13px;
+      outline: none;
+      transition: border-color 0.15s, box-shadow 0.15s;
+    }
+
+    .field input:focus,
+    .field select:focus {
+      border-color: var(--primary);
+      box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12);
+    }
+
+    /* Live streaming progress banner */
+    .stream-bar {
+      background: var(--surface);
+      border: 1px solid #bfdbfe;
+      border-radius: 10px;
+      padding: 12px 16px;
+      margin-bottom: 16px;
+      box-shadow: var(--shadow-sm);
+      display: none;
+    }
+
+    .stream-bar.show { display: block; }
+
+    .stream-bar-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-bottom: 8px;
+    }
+
+    .stream-status {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .live-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: var(--primary);
+      box-shadow: 0 0 0 0 rgba(37, 99, 235, 0.55);
+      animation: pulse-dot 1.4s infinite;
+      flex-shrink: 0;
+    }
+
+    @keyframes pulse-dot {
+      0% { box-shadow: 0 0 0 0 rgba(37, 99, 235, 0.55); }
+      70% { box-shadow: 0 0 0 8px rgba(37, 99, 235, 0); }
+      100% { box-shadow: 0 0 0 0 rgba(37, 99, 235, 0); }
+    }
+
+    .stream-right {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-size: 12px;
+      color: var(--text-muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .progress-track {
+      height: 6px;
+      background: var(--surface-subtle);
+      border-radius: 999px;
+      overflow: hidden;
+    }
+
+    .progress-fill {
+      height: 100%;
+      width: 8%;
+      background: linear-gradient(90deg, #2563eb, #0ea5e9);
+      border-radius: 999px;
+      transition: width 0.35s ease;
+    }
+
+    .progress-fill.indeterminate {
+      width: 35%;
+      animation: indeterminate 1.4s ease-in-out infinite;
+    }
+
+    @keyframes indeterminate {
+      0% { transform: translateX(-100%); }
+      100% { transform: translateX(320%); }
+    }
+
+    .banner {
+      border-radius: 10px;
+      padding: 12px 16px;
+      margin-bottom: 16px;
+      font-size: 13px;
+      display: none;
+    }
+
+    .banner.show { display: block; }
+
+    .banner-error {
+      background: var(--err-bg);
+      color: var(--err-text);
+      border: 1px solid #fecaca;
+    }
+
+    .banner-warn {
+      background: var(--warn-bg);
+      color: var(--warn-text);
+      border: 1px solid #fde68a;
+    }
+
+    .banner ul {
+      margin: 6px 0 0 18px;
+      padding: 0;
+    }
+
+    .table-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow-sm);
+      overflow: hidden;
+    }
+
+    .table-header {
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+      background: #fcfdff;
+    }
+
+    .table-title {
+      font-size: 14px;
+      font-weight: 700;
+      color: var(--text);
+    }
+
+    .table-meta {
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .table-wrap {
+      overflow-x: auto;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      text-align: left;
+      font-size: 13.5px;
+    }
+
+    thead th {
+      padding: 11px 16px;
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-muted);
+      background: var(--surface-subtle);
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+    }
+
+    tbody tr {
+      border-bottom: 1px solid var(--border);
+      cursor: pointer;
+      transition: background 0.2s;
+    }
+
+    tbody tr:last-child { border-bottom: none; }
+
+    tbody tr:hover { background: #f8fbff; }
+
+    tbody tr.just-updated {
+      animation: row-flash 1.2s ease-out;
+    }
+
+    @keyframes row-flash {
+      0% { background: #dbeafe; }
+      100% { background: transparent; }
+    }
+
+    tbody td {
+      padding: 13px 16px;
+      vertical-align: middle;
+    }
+
+    .svc-name-wrap {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .svc-link {
+      color: var(--primary);
+      font-weight: 600;
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      width: fit-content;
+    }
+
+    .svc-link:hover {
+      text-decoration: underline;
+      color: var(--primary-hover);
+    }
+
+    .svc-url-sub {
+      font-size: 12px;
+      color: var(--text-muted);
+      max-width: 340px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+
+    .badge-cr { background: var(--cr-bg); color: var(--cr-text); }
+    .badge-ae { background: var(--ae-bg); color: var(--ae-text); }
+    .badge-ok { background: var(--ok-bg); color: var(--ok-text); }
+    .badge-warn { background: var(--warn-bg); color: var(--warn-text); }
+    .badge-err { background: var(--err-bg); color: var(--err-text); }
+    .badge-idle { background: var(--idle-bg); color: var(--idle-text); }
+
+    .badge-pending {
+      background: #eff6ff;
+      color: #1d4ed8;
+      border: 1px solid #bfdbfe;
+    }
+
+    .mini-spin {
+      width: 11px;
+      height: 11px;
+      border: 2px solid #93c5fd;
+      border-top-color: #2563eb;
+      border-radius: 50%;
+      animation: spin 0.75s linear infinite;
+      display: inline-block;
+    }
+
+    .date-cell {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .date-primary {
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      color: var(--text);
+    }
+
+    .date-primary.none {
+      color: var(--text-muted);
+      font-weight: 500;
+    }
+
+    .date-sub {
+      font-size: 12px;
+      color: var(--text-muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .req-cell {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      max-width: 280px;
+    }
+
+    .req-path {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 12px;
+      color: var(--text-secondary);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .row-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      white-space: nowrap;
+    }
+
+    .icon-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 4px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text-secondary);
+      font-size: 12px;
+      font-weight: 500;
+      text-decoration: none;
+      transition: background 0.12s, color 0.12s, border-color 0.12s;
+    }
+
+    .icon-link:hover {
+      background: var(--primary-soft);
+      color: var(--primary);
+      border-color: #bfdbfe;
+    }
+
+    .state-box {
+      padding: 48px 24px;
+      text-align: center;
+      color: var(--text-muted);
+    }
+
+    .spinner {
+      width: 32px;
+      height: 32px;
+      border: 3px solid var(--border);
+      border-top-color: var(--primary);
+      border-radius: 50%;
+      animation: spin 0.8s linear infinite;
+      margin: 0 auto 14px;
+    }
+
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    /* Slide-over detail drawer */
+    .drawer-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.35);
+      z-index: 40;
+      display: none;
+      justify-content: flex-end;
+    }
+
+    .drawer-backdrop.open { display: flex; }
+
+    .drawer {
+      width: 100%;
+      max-width: 480px;
+      background: var(--surface);
+      height: 100%;
+      overflow-y: auto;
+      box-shadow: var(--shadow-lg);
+      display: flex;
+      flex-direction: column;
+    }
+
+    .drawer-head {
+      padding: 20px 22px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      position: sticky;
+      top: 0;
+      background: var(--surface);
+    }
+
+    .drawer-title {
+      margin: 0 0 6px;
+      font-size: 18px;
+      font-weight: 700;
+      word-break: break-word;
+    }
+
+    .drawer-close {
+      border: 1px solid var(--border);
+      background: var(--surface);
+      border-radius: 8px;
+      width: 32px;
+      height: 32px;
+      cursor: pointer;
+      font-size: 18px;
+      color: var(--text-secondary);
+      flex-shrink: 0;
+    }
+
+    .drawer-close:hover { background: var(--surface-subtle); }
+
+    .drawer-body {
+      padding: 20px 22px 28px;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+
+    .drawer-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .detail-section {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+    }
+
+    .detail-section-title {
+      padding: 9px 14px;
+      background: var(--surface-subtle);
+      border-bottom: 1px solid var(--border);
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-muted);
+    }
+
+    .detail-list {
+      margin: 0;
+      padding: 0;
+      list-style: none;
+    }
+
+    .detail-row {
+      display: flex;
+      justify-content: space-between;
+      gap: 14px;
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+      font-size: 13px;
+    }
+
+    .detail-row:last-child { border-bottom: none; }
+
+    .detail-key {
+      color: var(--text-muted);
+      font-weight: 500;
+      flex-shrink: 0;
+    }
+
+    .detail-val {
+      color: var(--text);
+      font-weight: 600;
+      text-align: right;
+      word-break: break-all;
+    }
+
+    .mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 12px;
+      font-weight: 500;
+    }
+
+    @media (max-width: 720px) {
+      .container { padding: 14px; }
+      .topbar-inner { padding: 14px; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-icon">G</div>
+        <div>
+          <h1>GCP Services — Last Access Monitor</h1>
+          <div class="brand-sub">
+            <span>Cloud Run &amp; App Engine live log activity</span>
+            <span id="activeProjectPill" class="project-pill">project: loading...</span>
+          </div>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <button id="stopBtn" class="btn btn-danger-outline" type="button" style="display: none;">■ Stop</button>
+        <button id="refreshBtn" class="btn btn-primary" type="button">↻ Pull Latest Logs</button>
+        <a id="csvBtn" class="btn" href="/api/v1/services/last-access?format=csv">⬇ Export CSV</a>
+        <a class="btn" href="/docs" target="_blank" rel="noopener noreferrer">API Docs</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="kpi-grid" aria-label="Summary metrics">
+      <div class="kpi-card active" data-kpi="all" title="Show all services">
+        <div class="kpi-label">Total Services</div>
+        <div id="kpiTotal" class="kpi-value">0</div>
+        <div class="kpi-hint">Click to show all</div>
+      </div>
+      <div class="kpi-card" data-kpi="cloud_run" title="Filter to Cloud Run">
+        <div class="kpi-label">Cloud Run</div>
+        <div id="kpiCloudRun" class="kpi-value">0</div>
+        <div class="kpi-hint">Filter Cloud Run</div>
+      </div>
+      <div class="kpi-card" data-kpi="app_engine" title="Filter to App Engine">
+        <div class="kpi-label">App Engine</div>
+        <div id="kpiAppEngine" class="kpi-value">0</div>
+        <div class="kpi-hint">Filter App Engine</div>
+      </div>
+      <div class="kpi-card" data-kpi="active" title="Filter to services with recent access">
+        <div class="kpi-label">Accessed Recently</div>
+        <div id="kpiActive" class="kpi-value">0</div>
+        <div class="kpi-hint">Within lookback window</div>
+      </div>
+      <div class="kpi-card" data-kpi="idle" title="Filter to services with no recent logs">
+        <div class="kpi-label">No Recent Access</div>
+        <div id="kpiIdle" class="kpi-value">0</div>
+        <div class="kpi-hint">Confirmed idle in window</div>
+      </div>
+    </section>
+
+    <section class="controls-card" aria-label="Filters">
+      <div class="field grow">
+        <label for="searchInput">Search Services</label>
+        <input id="searchInput" type="search" placeholder="Filter by service name, region, or URL..." />
+      </div>
+      <div class="field">
+        <label for="projectInput">GCP Project ID</label>
+        <input id="projectInput" type="text" placeholder="from config.json" />
+      </div>
+      <div class="field">
+        <label for="platformSelect">Platform</label>
+        <select id="platformSelect">
+          <option value="all">All Platforms</option>
+          <option value="cloud_run">Cloud Run</option>
+          <option value="app_engine">App Engine</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="statusSelect">Access Status</label>
+        <select id="statusSelect">
+          <option value="all">All Statuses</option>
+          <option value="active">Accessed Recently</option>
+          <option value="idle">No Recent Access</option>
+          <option value="pending">Still Checking</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="lookbackSelect">Lookback Window</label>
+        <select id="lookbackSelect">
+          <option value="7">Last 7 days</option>
+          <option value="30" selected>Last 30 days</option>
+          <option value="60">Last 60 days</option>
+          <option value="90">Last 90 days</option>
+          <option value="365">Last 365 days</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="logScopeSelect">Log Scope</label>
+        <select id="logScopeSelect">
+          <option value="requests" selected>HTTP Requests</option>
+          <option value="all">All Logs</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="sortSelect">Sort Order</label>
+        <select id="sortSelect">
+          <option value="last_access_desc" selected>Most Recent First</option>
+          <option value="last_access_asc">Stale / Idle First</option>
+          <option value="name">Name (A–Z)</option>
+        </select>
+      </div>
+    </section>
+
+    <section id="streamBar" class="stream-bar" aria-live="polite">
+      <div class="stream-bar-top">
+        <div class="stream-status">
+          <span class="live-dot"></span>
+          <span id="streamMsg">Connecting to GCP...</span>
+        </div>
+        <div class="stream-right">
+          <span id="streamCounts">0 checked</span>
+          <span id="streamElapsed">0s elapsed</span>
+        </div>
+      </div>
+      <div class="progress-track">
+        <div id="progressFill" class="progress-fill indeterminate"></div>
+      </div>
+    </section>
+
+    <div id="errorBanner" class="banner banner-error" role="alert"></div>
+    <div id="warnBanner" class="banner banner-warn" role="status"></div>
+
+    <section class="table-card">
+      <div class="table-header">
+        <div id="tableTitle" class="table-title">Services</div>
+        <div id="tableMeta" class="table-meta">Connecting...</div>
+      </div>
+
+      <div id="loadingBox" class="state-box">
+        <div class="spinner"></div>
+        <div style="font-weight: 600; color: var(--text);">
+          Discovering Cloud Run &amp; App Engine services...
+        </div>
+        <div style="font-size: 12px; margin-top: 6px;">
+          Services will appear here incrementally as they are found and checked.
+        </div>
+      </div>
+
+      <div id="emptyBox" class="state-box" style="display: none;">
+        <div style="font-weight: 600; color: var(--text); margin-bottom: 4px;">No matching services</div>
+        <div style="font-size: 13px;">Try clearing your search filter or adjusting the lookback window.</div>
+      </div>
+
+      <div id="tableWrap" class="table-wrap" style="display: none;">
+        <table>
+          <thead>
+            <tr>
+              <th>Service</th>
+              <th>Platform</th>
+              <th>Location</th>
+              <th>Latest Access Date</th>
+              <th>Latest Request</th>
+              <th>Quick Links</th>
+            </tr>
+          </thead>
+          <tbody id="servicesTbody"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <div id="drawerBackdrop" class="drawer-backdrop" aria-hidden="true">
+    <aside class="drawer" role="dialog" aria-modal="true" aria-labelledby="drawerTitle">
+      <div class="drawer-head">
+        <div>
+          <h2 id="drawerTitle" class="drawer-title"></h2>
+          <div id="drawerBadges" style="display: flex; gap: 6px; flex-wrap: wrap;"></div>
+        </div>
+        <button id="drawerCloseBtn" class="drawer-close" type="button" aria-label="Close details">×</button>
+      </div>
+      <div id="drawerBody" class="drawer-body"></div>
+    </aside>
+  </div>
+
+  <script>
+    const state = {
+      projectId: "",
+      lookbackDays: 30,
+      logScope: "requests",
+      generatedAt: null,
+      servicesMap: new Map(), // key -> service object
+      recentlyUpdatedKeys: new Set(),
+      warnings: [],
+      streaming: false,
+      eventSource: null,
+      timerId: null,
+      startedAt: 0,
+      openDrawerKey: null,
+    };
+
+    const el = {
+      activeProjectPill: document.getElementById("activeProjectPill"),
+      refreshBtn: document.getElementById("refreshBtn"),
+      stopBtn: document.getElementById("stopBtn"),
+      csvBtn: document.getElementById("csvBtn"),
+      kpiTotal: document.getElementById("kpiTotal"),
+      kpiCloudRun: document.getElementById("kpiCloudRun"),
+      kpiAppEngine: document.getElementById("kpiAppEngine"),
+      kpiActive: document.getElementById("kpiActive"),
+      kpiIdle: document.getElementById("kpiIdle"),
+      searchInput: document.getElementById("searchInput"),
+      projectInput: document.getElementById("projectInput"),
+      platformSelect: document.getElementById("platformSelect"),
+      statusSelect: document.getElementById("statusSelect"),
+      lookbackSelect: document.getElementById("lookbackSelect"),
+      logScopeSelect: document.getElementById("logScopeSelect"),
+      sortSelect: document.getElementById("sortSelect"),
+      streamBar: document.getElementById("streamBar"),
+      streamMsg: document.getElementById("streamMsg"),
+      streamCounts: document.getElementById("streamCounts"),
+      streamElapsed: document.getElementById("streamElapsed"),
+      progressFill: document.getElementById("progressFill"),
+      errorBanner: document.getElementById("errorBanner"),
+      warnBanner: document.getElementById("warnBanner"),
+      tableTitle: document.getElementById("tableTitle"),
+      tableMeta: document.getElementById("tableMeta"),
+      loadingBox: document.getElementById("loadingBox"),
+      emptyBox: document.getElementById("emptyBox"),
+      tableWrap: document.getElementById("tableWrap"),
+      servicesTbody: document.getElementById("servicesTbody"),
+      drawerBackdrop: document.getElementById("drawerBackdrop"),
+      drawerTitle: document.getElementById("drawerTitle"),
+      drawerBadges: document.getElementById("drawerBadges"),
+      drawerBody: document.getElementById("drawerBody"),
+      drawerCloseBtn: document.getElementById("drawerCloseBtn"),
+    };
+
+    function serviceKey(svc) {
+      return `${svc.platform}::${svc.platform === "cloud_run" ? (svc.location || "") : ""}::${svc.service_name}`;
+    }
+
+    function escapeHtml(str) {
+      return String(str ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
+    function safeHref(url) {
+      if (!url) return null;
+      try {
+        const parsed = new URL(url);
+        if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+          return parsed.href;
+        }
+      } catch (_) {}
+      return null;
+    }
+
+    function buildConsoleUrl(projectId, svc) {
+      const p = encodeURIComponent(projectId || "");
+      if (svc.platform === "cloud_run" && svc.location) {
+        return `https://console.cloud.google.com/run/detail/${encodeURIComponent(svc.location)}/${encodeURIComponent(svc.service_name)}/metrics?project=${p}`;
+      }
+      if (svc.platform === "cloud_run") {
+        return `https://console.cloud.google.com/run?project=${p}`;
+      }
+      return `https://console.cloud.google.com/appengine/services?project=${p}`;
+    }
+
+    function buildLogsExplorerUrl(projectId, svc) {
+      const p = encodeURIComponent(projectId || "");
+      let query;
+      if (svc.platform === "cloud_run") {
+        query = `resource.type="cloud_run_revision"\nresource.labels.service_name="${svc.service_name}"`;
+        if (svc.location) {
+          query += `\nresource.labels.location="${svc.location}"`;
+        }
+      } else {
+        query = `resource.type="gae_app"\nresource.labels.module_id="${svc.service_name}"`;
+      }
+      return `https://console.cloud.google.com/logs/query;query=${encodeURIComponent(query)}?project=${p}`;
+    }
+
+    function formatLocalTime(isoStr) {
+      if (!isoStr) return "—";
+      const d = new Date(isoStr);
+      if (Number.isNaN(d.getTime())) return isoStr;
+      return d.toLocaleString(undefined, {
+        year: "numeric",
+        month: "short",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+      });
+    }
+
+    function formatAgeLabel(days) {
+      if (days === null || days === undefined) return "No logs in window";
+      if (days === 0) return "Today";
+      if (days === 1) return "1 day ago";
+      return `${days} days ago`;
+    }
+
+    function statusBadgeClass(code) {
+      if (code == null) return "badge-idle";
+      if (code >= 500) return "badge-err";
+      if (code >= 400) return "badge-warn";
+      return "badge-ok";
+    }
+
+    function buildQueryParams(forCsv = false) {
+      const params = new URLSearchParams();
+      const proj = el.projectInput.value.trim();
+      if (proj) params.set("project_id", proj);
+      params.set("lookback_days", el.lookbackSelect.value);
+      params.set("log_scope", el.logScopeSelect.value);
+      params.set("sort_by", el.sortSelect.value);
+      if (forCsv) params.set("format", "csv");
+      return params;
+    }
+
+    function updateCsvLink() {
+      el.csvBtn.href = `/api/v1/services/last-access?${buildQueryParams(true).toString()}`;
+    }
+
+    function showError(msg) {
+      if (!msg) {
+        el.errorBanner.classList.remove("show");
+        el.errorBanner.textContent = "";
+        return;
+      }
+      el.errorBanner.textContent = msg;
+      el.errorBanner.classList.add("show");
+    }
+
+    function renderWarnings() {
+      if (!state.warnings.length) {
+        el.warnBanner.classList.remove("show");
+        el.warnBanner.innerHTML = "";
+        return;
+      }
+      el.warnBanner.innerHTML =
+        `<strong>Notes from GCP discovery:</strong><ul>` +
+        state.warnings.map((w) => `<li>${escapeHtml(w)}</li>`).join("") +
+        `</ul>`;
+      el.warnBanner.classList.add("show");
+    }
+
+    function updateKpisAndProgress() {
+      const all = Array.from(state.servicesMap.values());
+      const total = all.length;
+      let cr = 0;
+      let ae = 0;
+      let active = 0;
+      let idle = 0;
+      let checked = 0;
+
+      for (const s of all) {
+        if (s.platform === "cloud_run") cr++;
+        else ae++;
+        if (s.status === "checked") {
+          checked++;
+          if (s.last_access_date) active++;
+          else idle++;
+        }
+      }
+
+      el.kpiTotal.textContent = total;
+      el.kpiCloudRun.textContent = cr;
+      el.kpiAppEngine.textContent = ae;
+      el.kpiActive.textContent = active;
+      el.kpiIdle.textContent = idle;
+
+      if (total > 0) {
+        el.streamCounts.textContent = `${checked} / ${total} checked`;
+        const pct = Math.max(5, Math.round((checked / total) * 100));
+        el.progressFill.classList.remove("indeterminate");
+        el.progressFill.style.width = `${pct}%`;
+      } else {
+        el.streamCounts.textContent = "Discovering...";
+        el.progressFill.classList.add("indeterminate");
+      }
+    }
+
+    function sortServicesClient(list) {
+      const sortBy = el.sortSelect.value;
+      const copy = [...list];
+
+      if (sortBy === "name") {
+        return copy.sort((a, b) =>
+          a.platform.localeCompare(b.platform) ||
+          a.service_name.toLowerCase().localeCompare(b.service_name.toLowerCase()) ||
+          (a.location || "").localeCompare(b.location || "")
+        );
+      }
+
+      if (sortBy === "last_access_asc") {
+        // Confirmed idle first, then oldest access first, then pending last
+        const rank = (s) => {
+          if (s.status !== "checked") return 2;
+          return s.last_access_timestamp ? 1 : 0;
+        };
+        return copy.sort((a, b) => {
+          const ra = rank(a);
+          const rb = rank(b);
+          if (ra !== rb) return ra - rb;
+          if (a.last_access_timestamp && b.last_access_timestamp) {
+            return new Date(a.last_access_timestamp) - new Date(b.last_access_timestamp);
+          }
+          return a.service_name.toLowerCase().localeCompare(b.service_name.toLowerCase());
+        });
+      }
+
+      // Default: last_access_desc — newest access first, then pending (still checking), then confirmed idle
+      const rankDesc = (s) => {
+        if (s.last_access_timestamp) return 0;
+        if (s.status !== "checked") return 1;
+        return 2;
+      };
+      return copy.sort((a, b) => {
+        const ra = rankDesc(a);
+        const rb = rankDesc(b);
+        if (ra !== rb) return ra - rb;
+        if (a.last_access_timestamp && b.last_access_timestamp) {
+          return new Date(b.last_access_timestamp) - new Date(a.last_access_timestamp);
+        }
+        return a.service_name.toLowerCase().localeCompare(b.service_name.toLowerCase());
+      });
+    }
+
+    function getFilteredServices() {
+      const search = el.searchInput.value.trim().toLowerCase();
+      const platformFilter = el.platformSelect.value;
+      const statusFilter = el.statusSelect.value;
+
+      const matched = [];
+      for (const svc of state.servicesMap.values()) {
+        if (platformFilter !== "all" && svc.platform !== platformFilter) continue;
+        if (statusFilter === "active" && !svc.last_access_date) continue;
+        if (statusFilter === "idle" && (svc.status !== "checked" || svc.last_access_date)) continue;
+        if (statusFilter === "pending" && svc.status === "checked") continue;
+        if (search) {
+          const hay = `${svc.service_name} ${svc.location || ""} ${svc.url || ""} ${svc.platform}`.toLowerCase();
+          if (!hay.includes(search)) continue;
+        }
+        matched.push(svc);
+      }
+      return sortServicesClient(matched);
+    }
+
+    function renderTable() {
+      const total = state.servicesMap.size;
+      const filtered = getFilteredServices();
+
+      if (total === 0 && state.streaming) {
+        el.loadingBox.style.display = "block";
+        el.tableWrap.style.display = "none";
+        el.emptyBox.style.display = "none";
+        el.tableTitle.textContent = "Discovering services...";
+        return;
+      }
+
+      el.loadingBox.style.display = "none";
+      el.tableTitle.textContent = `Showing ${filtered.length} of ${total} services`;
+      const statusSuffix = state.streaming ? " · Streaming live..." : (state.generatedAt ? ` · Updated ${formatLocalTime(state.generatedAt)}` : "");
+      el.tableMeta.textContent = `Lookback: ${state.lookbackDays}d (${state.logScope})${statusSuffix}`;
+
+      if (filtered.length === 0) {
+        el.tableWrap.style.display = "none";
+        el.emptyBox.style.display = "block";
+        return;
+      }
+
+      el.emptyBox.style.display = "none";
+      el.tableWrap.style.display = "block";
+
+      el.servicesTbody.innerHTML = filtered
+        .map((svc) => {
+          const key = serviceKey(svc);
+          const flashClass = state.recentlyUpdatedKeys.has(key) ? "just-updated" : "";
+          const liveHref = safeHref(svc.url);
+          const consoleUrl = buildConsoleUrl(state.projectId, svc);
+          const logsUrl = buildLogsExplorerUrl(state.projectId, svc);
+          const primaryHref = liveHref || consoleUrl;
+          const platformBadge =
+            svc.platform === "cloud_run"
+              ? `<span class="badge badge-cr">Cloud Run</span>`
+              : `<span class="badge badge-ae">App Engine</span>`;
+
+          let dateHtml;
+          if (svc.status !== "checked") {
+            dateHtml = `<span class="badge badge-pending"><span class="mini-spin"></span> Checking logs...</span>`;
+          } else if (svc.last_access_date) {
+            dateHtml = `<div class="date-cell">
+                 <span class="date-primary">${escapeHtml(svc.last_access_date)}</span>
+                 <span class="date-sub">${escapeHtml(formatAgeLabel(svc.days_since_last_access))} · ${escapeHtml(formatLocalTime(svc.last_access_timestamp))}</span>
+               </div>`;
+          } else {
+            dateHtml = `<div class="date-cell">
+                 <span class="date-primary none">No access found</span>
+                 <span class="date-sub">${svc.log_fetch_error ? "Log fetch error" : `None in last ${state.lookbackDays}d`}</span>
+               </div>`;
+          }
+
+          let reqHtml = `<span style="color: var(--text-muted); font-size: 12px;">—</span>`;
+          if (svc.latest_log) {
+            const method = svc.latest_log.http_method
+              ? `<span class="badge badge-idle">${escapeHtml(svc.latest_log.http_method)}</span>`
+              : "";
+            const code =
+              svc.latest_log.http_status != null
+                ? `<span class="badge ${statusBadgeClass(svc.latest_log.http_status)}">${escapeHtml(svc.latest_log.http_status)}</span>`
+                : "";
+            let pathText = svc.latest_log.request_url || "";
+            try {
+              if (pathText.startsWith("http")) {
+                const u = new URL(pathText);
+                pathText = u.pathname + u.search;
+              }
+            } catch (_) {}
+            reqHtml = `<div class="req-cell">${method}${code}<span class="req-path" title="${escapeHtml(svc.latest_log.request_url || "")}">${escapeHtml(pathText)}</span></div>`;
+          }
+
+          return `
+            <tr data-key="${escapeHtml(key)}" class="${flashClass}">
+              <td>
+                <div class="svc-name-wrap">
+                  <a class="svc-link" href="${escapeHtml(primaryHref)}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">
+                    ${escapeHtml(svc.service_name)} <span style="font-size: 11px;">↗</span>
+                  </a>
+                  <span class="svc-url-sub" title="${escapeHtml(svc.url || "")}">${escapeHtml(svc.url || "No public URL")}</span>
+                </div>
+              </td>
+              <td>${platformBadge}</td>
+              <td><span class="mono">${escapeHtml(svc.location || "—")}</span></td>
+              <td>${dateHtml}</td>
+              <td>${reqHtml}</td>
+              <td>
+                <div class="row-actions" onclick="event.stopPropagation()">
+                  ${liveHref ? `<a class="icon-link" href="${escapeHtml(liveHref)}" target="_blank" rel="noopener noreferrer">Open ↗</a>` : ""}
+                  <a class="icon-link" href="${escapeHtml(consoleUrl)}" target="_blank" rel="noopener noreferrer">Console</a>
+                  <a class="icon-link" href="${escapeHtml(logsUrl)}" target="_blank" rel="noopener noreferrer">Logs</a>
+                </div>
+              </td>
+            </tr>
+          `;
+        })
+        .join("");
+
+      Array.from(el.servicesTbody.querySelectorAll("tr")).forEach((row) => {
+        row.addEventListener("click", () => {
+          const svc = state.servicesMap.get(row.dataset.key);
+          if (svc) openDrawer(svc);
+        });
+      });
+
+      if (state.openDrawerKey && state.servicesMap.has(state.openDrawerKey)) {
+        openDrawer(state.servicesMap.get(state.openDrawerKey));
+      }
+    }
+
+    function openDrawer(svc) {
+      state.openDrawerKey = serviceKey(svc);
+      const liveHref = safeHref(svc.url);
+      const consoleUrl = buildConsoleUrl(state.projectId, svc);
+      const logsUrl = buildLogsExplorerUrl(state.projectId, svc);
+
+      el.drawerTitle.textContent = svc.service_name;
+      el.drawerBadges.innerHTML =
+        (svc.platform === "cloud_run"
+          ? `<span class="badge badge-cr">Cloud Run</span>`
+          : `<span class="badge badge-ae">App Engine</span>`) +
+        (svc.location ? `<span class="badge badge-idle">${escapeHtml(svc.location)}</span>` : "") +
+        (svc.status !== "checked"
+          ? `<span class="badge badge-pending"><span class="mini-spin"></span> Checking logs</span>`
+          : svc.last_access_date
+            ? `<span class="badge badge-ok">${escapeHtml(formatAgeLabel(svc.days_since_last_access))}</span>`
+            : `<span class="badge badge-idle">No Recent Access</span>`);
+
+      const latest = svc.latest_log;
+      el.drawerBody.innerHTML = `
+        <div class="drawer-links">
+          ${liveHref ? `<a class="btn btn-primary" href="${escapeHtml(liveHref)}" target="_blank" rel="noopener noreferrer">Open Service URL ↗</a>` : ""}
+          <a class="btn" href="${escapeHtml(consoleUrl)}" target="_blank" rel="noopener noreferrer">GCP Console ↗</a>
+          <a class="btn" href="${escapeHtml(logsUrl)}" target="_blank" rel="noopener noreferrer">Cloud Logging ↗</a>
+        </div>
+
+        <div class="detail-section">
+          <div class="detail-section-title">Access Overview</div>
+          <ul class="detail-list">
+            <li class="detail-row">
+              <span class="detail-key">Last Access Date (UTC)</span>
+              <span class="detail-val">${escapeHtml(svc.status !== "checked" ? "Checking logs..." : (svc.last_access_date || "None in lookback window"))}</span>
+            </li>
+            <li class="detail-row">
+              <span class="detail-key">Last Access Timestamp</span>
+              <span class="detail-val">${escapeHtml(formatLocalTime(svc.last_access_timestamp))}</span>
+            </li>
+            <li class="detail-row">
+              <span class="detail-key">UTC ISO Timestamp</span>
+              <span class="detail-val mono">${escapeHtml(svc.last_access_timestamp || "—")}</span>
+            </li>
+            <li class="detail-row">
+              <span class="detail-key">Days Since Last Access</span>
+              <span class="detail-val">${svc.days_since_last_access != null ? escapeHtml(svc.days_since_last_access) : "—"}</span>
+            </li>
+            <li class="detail-row">
+              <span class="detail-key">Last Deployed</span>
+              <span class="detail-val">${escapeHtml(formatLocalTime(svc.last_deployed_at))}</span>
+            </li>
+            <li class="detail-row">
+              <span class="detail-key">Service URL</span>
+              <span class="detail-val mono">${escapeHtml(svc.url || "—")}</span>
+            </li>
+          </ul>
+        </div>
+
+        ${
+          latest
+            ? `<div class="detail-section">
+                 <div class="detail-section-title">Latest Pull Log Entry</div>
+                 <ul class="detail-list">
+                   <li class="detail-row">
+                     <span class="detail-key">HTTP Method / Status</span>
+                     <span class="detail-val">${escapeHtml(latest.http_method || "—")} ${latest.http_status != null ? `(${escapeHtml(latest.http_status)})` : ""}</span>
+                   </li>
+                   <li class="detail-row">
+                     <span class="detail-key">Request URL</span>
+                     <span class="detail-val mono">${escapeHtml(latest.request_url || "—")}</span>
+                   </li>
+                   <li class="detail-row">
+                     <span class="detail-key">Severity</span>
+                     <span class="detail-val">${escapeHtml(latest.severity || "—")}</span>
+                   </li>
+                   <li class="detail-row">
+                     <span class="detail-key">Revision / Version</span>
+                     <span class="detail-val mono">${escapeHtml(latest.revision_or_version || "—")}</span>
+                   </li>
+                   <li class="detail-row">
+                     <span class="detail-key">Log Name</span>
+                     <span class="detail-val mono">${escapeHtml(latest.log_name || "—")}</span>
+                   </li>
+                 </ul>
+               </div>`
+            : ""
+        }
+
+        ${
+          svc.log_fetch_error
+            ? `<div class="banner banner-error show"><strong>Log Fetch Error:</strong> ${escapeHtml(svc.log_fetch_error)}</div>`
+            : ""
+        }
+      `;
+
+      el.drawerBackdrop.classList.add("open");
+      el.drawerBackdrop.setAttribute("aria-hidden", "false");
+    }
+
+    function closeDrawer() {
+      state.openDrawerKey = null;
+      el.drawerBackdrop.classList.remove("open");
+      el.drawerBackdrop.setAttribute("aria-hidden", "true");
+    }
+
+    function syncActiveKpi() {
+      const p = el.platformSelect.value;
+      const s = el.statusSelect.value;
+      let activeKey = "all";
+      if (p === "cloud_run" && s === "all") activeKey = "cloud_run";
+      else if (p === "app_engine" && s === "all") activeKey = "app_engine";
+      else if (p === "all" && s === "active") activeKey = "active";
+      else if (p === "all" && s === "idle") activeKey = "idle";
+
+      document.querySelectorAll(".kpi-card").forEach((card) => {
+        card.classList.toggle("active", card.dataset.kpi === activeKey);
+      });
+    }
+
+    function stopStream(reason = null) {
+      if (state.eventSource) {
+        state.eventSource.close();
+        state.eventSource = null;
+      }
+      state.streaming = false;
+      clearInterval(state.timerId);
+      el.stopBtn.style.display = "none";
+      el.refreshBtn.disabled = false;
+      el.streamBar.classList.remove("show");
+      if (reason) {
+        el.tableMeta.textContent = `${reason} · ${state.servicesMap.size} services loaded`;
+      }
+      renderTable();
+    }
+
+    function startStream() {
+      stopStream();
+      showError(null);
+      state.servicesMap.clear();
+      state.recentlyUpdatedKeys.clear();
+      state.warnings = [];
+      state.generatedAt = null;
+      state.lookbackDays = Number(el.lookbackSelect.value) || 30;
+      state.logScope = el.logScopeSelect.value;
+      renderWarnings();
+      updateCsvLink();
+
+      state.streaming = true;
+      state.startedAt = Date.now();
+      el.refreshBtn.disabled = true;
+      el.stopBtn.style.display = "inline-flex";
+      el.streamBar.classList.add("show");
+      el.streamMsg.textContent = "Discovering Cloud Run & App Engine services...";
+      el.streamElapsed.textContent = "0s elapsed";
+      updateKpisAndProgress();
+      renderTable();
+
+      state.timerId = setInterval(() => {
+        const secs = Math.floor((Date.now() - state.startedAt) / 1000);
+        el.streamElapsed.textContent = `${secs}s elapsed`;
+      }, 1000);
+
+      const url = `/api/v1/services/last-access/stream?${buildQueryParams(false).toString()}`;
+      const es = new EventSource(url);
+      state.eventSource = es;
+
+      es.addEventListener("started", (evt) => {
+        const data = JSON.parse(evt.data);
+        state.projectId = data.project_id;
+        state.lookbackDays = data.lookback_days;
+        state.logScope = data.log_scope;
+        state.generatedAt = data.generated_at;
+        el.activeProjectPill.textContent = `project: ${data.project_id}`;
+        if (!el.projectInput.value.trim()) {
+          el.projectInput.value = data.project_id;
+        }
+        updateCsvLink();
+      });
+
+      es.addEventListener("progress", (evt) => {
+        const data = JSON.parse(evt.data);
+        if (data.message) {
+          el.streamMsg.textContent = data.message;
+        }
+      });
+
+      es.addEventListener("services_discovered", (evt) => {
+        const data = JSON.parse(evt.data);
+        for (const svc of data.services || []) {
+          const key = serviceKey(svc);
+          if (!state.servicesMap.has(key)) {
+            state.servicesMap.set(key, svc);
+          }
+        }
+        const regionText = data.region ? ` (${data.region})` : "";
+        el.streamMsg.textContent = `Discovered ${state.servicesMap.size} services${regionText} — pulling latest logs...`;
+        updateKpisAndProgress();
+        renderTable();
+      });
+
+      es.addEventListener("service_updated", (evt) => {
+        const data = JSON.parse(evt.data);
+        const updatedKeys = [];
+        for (const svc of data.services || []) {
+          const key = serviceKey(svc);
+          state.servicesMap.set(key, svc);
+          state.recentlyUpdatedKeys.add(key);
+          updatedKeys.push(key);
+        }
+        updateKpisAndProgress();
+        renderTable();
+        setTimeout(() => {
+          updatedKeys.forEach((k) => state.recentlyUpdatedKeys.delete(k));
+        }, 1200);
+      });
+
+      es.addEventListener("warning", (evt) => {
+        const data = JSON.parse(evt.data);
+        if (data.message && !state.warnings.includes(data.message)) {
+          state.warnings.push(data.message);
+          renderWarnings();
+        }
+      });
+
+      es.addEventListener("complete", (evt) => {
+        const data = JSON.parse(evt.data);
+        state.generatedAt = data.generated_at || state.generatedAt;
+        if (Array.isArray(data.warnings)) {
+          state.warnings = data.warnings;
+          renderWarnings();
+        }
+        updateKpisAndProgress();
+        stopStream();
+      });
+
+      es.addEventListener("error", (evt) => {
+        if (evt.data) {
+          try {
+            const data = JSON.parse(evt.data);
+            showError(data.detail || "Stream failed.");
+          } catch (_) {
+            showError("Failed to stream service logs from server.");
+          }
+        } else if (state.streaming) {
+          showError("Lost connection to the server while streaming logs.");
+        }
+        stopStream();
+      });
+    }
+
+    async function init() {
+      try {
+        const cfgResp = await fetch("/api/v1/config-summary");
+        if (cfgResp.ok) {
+          const cfg = await cfgResp.json();
+          if (cfg.project_id) {
+            el.projectInput.value = cfg.project_id;
+            state.projectId = cfg.project_id;
+            el.activeProjectPill.textContent = `project: ${cfg.project_id}`;
+          }
+          if (cfg.default_lookback_days) {
+            const opt = el.lookbackSelect.querySelector(`option[value="${cfg.default_lookback_days}"]`);
+            if (opt) el.lookbackSelect.value = String(cfg.default_lookback_days);
+          }
+        }
+      } catch (_) {}
+
+      startStream();
+    }
+
+    el.refreshBtn.addEventListener("click", startStream);
+    el.stopBtn.addEventListener("click", () => stopStream("Stopped by user"));
+    el.lookbackSelect.addEventListener("change", startStream);
+    el.logScopeSelect.addEventListener("change", startStream);
+    el.projectInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") startStream();
+    });
+
+    // Pure client-side sorting/filtering works instantaneously even mid-stream!
+    el.sortSelect.addEventListener("change", () => {
+      updateCsvLink();
+      renderTable();
+    });
+    el.searchInput.addEventListener("input", renderTable);
+    el.platformSelect.addEventListener("change", () => {
+      syncActiveKpi();
+      renderTable();
+    });
+    el.statusSelect.addEventListener("change", () => {
+      syncActiveKpi();
+      renderTable();
+    });
+
+    document.querySelectorAll(".kpi-card").forEach((card) => {
+      card.addEventListener("click", () => {
+        const key = card.dataset.kpi;
+        if (key === "all") {
+          el.platformSelect.value = "all";
+          el.statusSelect.value = "all";
+        } else if (key === "cloud_run" || key === "app_engine") {
+          el.platformSelect.value = key;
+          el.statusSelect.value = "all";
+        } else if (key === "active" || key === "idle") {
+          el.platformSelect.value = "all";
+          el.statusSelect.value = key;
+        }
+        syncActiveKpi();
+        renderTable();
+      });
+    });
+
+    el.drawerCloseBtn.addEventListener("click", closeDrawer);
+    el.drawerBackdrop.addEventListener("click", (e) => {
+      if (e.target === el.drawerBackdrop) closeDrawer();
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") closeDrawer();
+    });
+
+    init();
+  </script>
+</body>
+</html>

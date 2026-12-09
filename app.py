@@ -1,0 +1,471 @@
+"""FastAPI service to discover Cloud Run & App Engine services and their last access dates."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import threading
+from datetime import datetime
+from enum import Enum
+from functools import lru_cache
+from pathlib import Path
+from typing import Annotated, Any
+
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi.responses import HTMLResponse, StreamingResponse
+from pydantic import BaseModel, Field
+
+from config import ConfigLoadError, load_config
+from gcp_service import (
+    AuthenticationError,
+    ConfigurationError,
+    GCPLogAccessAnalyzer,
+    LogScope,
+    Platform,
+    ServiceAccessReport,
+    SortOrder,
+    render_report_csv,
+)
+
+APP_CONFIG = load_config()
+
+logging.basicConfig(
+    level=APP_CONFIG.log_level,
+    format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+)
+logger = logging.getLogger(__name__)
+if APP_CONFIG.config_file:
+    logger.info("Loaded configuration from %s", APP_CONFIG.config_file)
+
+DEFAULT_LOOKBACK_DAYS = APP_CONFIG.default_lookback_days
+DASHBOARD_HTML_PATH = Path(__file__).resolve().parent / "templates" / "index.html"
+
+
+class OutputFormat(str, Enum):
+    JSON = "json"
+    CSV = "csv"
+
+
+class HealthResponse(BaseModel):
+    status: str = "ok"
+    service: str = "gcp-service-last-access"
+
+
+class LatestLogResponse(BaseModel):
+    timestamp: datetime
+    log_name: str | None = None
+    severity: str | None = None
+    http_method: str | None = None
+    http_status: int | None = None
+    request_url: str | None = None
+    revision_or_version: str | None = None
+
+
+class ServiceLastAccessItem(BaseModel):
+    platform: Platform
+    service_name: str
+    location: str | None = None
+    url: str | None = None
+    last_access_date: str | None = Field(
+        default=None,
+        description="UTC date (YYYY-MM-DD) of the latest matching log entry, or null if none found in lookback window.",
+    )
+    last_access_timestamp: datetime | None = Field(
+        default=None,
+        description="Full UTC ISO-8601 timestamp of the latest matching log entry.",
+    )
+    days_since_last_access: int | None = Field(
+        default=None,
+        description="Whole days elapsed since the latest matching log entry.",
+    )
+    last_deployed_at: datetime | None = None
+    latest_log: LatestLogResponse | None = None
+    log_fetch_error: str | None = None
+
+
+class ReportSummaryResponse(BaseModel):
+    total_services: int
+    cloud_run_services: int
+    app_engine_services: int
+    services_with_recent_access: int
+    services_without_recent_access: int
+
+
+class ServiceLastAccessReportResponse(BaseModel):
+    project_id: str
+    generated_at: datetime
+    lookback_days: int
+    window_start: datetime
+    log_scope: LogScope
+    platforms_queried: list[Platform]
+    summary: ReportSummaryResponse
+    services: list[ServiceLastAccessItem]
+    warnings: list[str] = Field(default_factory=list)
+
+
+app = FastAPI(
+    title="GCP Service Last Access API",
+    description=(
+        "Discovers Google Cloud Run and App Engine services in a GCP project, "
+        "fetches the latest logs from Cloud Logging, and reports each service's "
+        "last access date."
+    ),
+    version="1.0.0",
+)
+
+
+@lru_cache(maxsize=1)
+def get_analyzer() -> GCPLogAccessAnalyzer:
+    return GCPLogAccessAnalyzer(config=APP_CONFIG)
+
+
+def _to_response_model(
+    report: ServiceAccessReport,
+    *,
+    include_latest_log: bool,
+) -> ServiceLastAccessReportResponse:
+    items: list[ServiceLastAccessItem] = []
+    for svc in report.services:
+        latest_log = None
+        if include_latest_log and svc.latest_log is not None:
+            latest_log = LatestLogResponse(
+                timestamp=svc.latest_log.timestamp,
+                log_name=svc.latest_log.log_name,
+                severity=svc.latest_log.severity,
+                http_method=svc.latest_log.http_method,
+                http_status=svc.latest_log.http_status,
+                request_url=svc.latest_log.request_url,
+                revision_or_version=svc.latest_log.revision_or_version,
+            )
+        items.append(
+            ServiceLastAccessItem(
+                platform=svc.platform,
+                service_name=svc.service_name,
+                location=svc.location,
+                url=svc.url,
+                last_access_date=svc.last_access_date,
+                last_access_timestamp=svc.last_access_timestamp,
+                days_since_last_access=svc.days_since_last_access,
+                last_deployed_at=svc.last_deployed_at,
+                latest_log=latest_log,
+                log_fetch_error=svc.log_fetch_error,
+            )
+        )
+
+    return ServiceLastAccessReportResponse(
+        project_id=report.project_id,
+        generated_at=report.generated_at,
+        lookback_days=report.lookback_days,
+        window_start=report.window_start,
+        log_scope=report.log_scope,
+        platforms_queried=report.platforms_queried,
+        summary=ReportSummaryResponse(
+            total_services=report.summary.total_services,
+            cloud_run_services=report.summary.cloud_run_services,
+            app_engine_services=report.summary.app_engine_services,
+            services_with_recent_access=report.summary.services_with_recent_access,
+            services_without_recent_access=report.summary.services_without_recent_access,
+        ),
+        services=items,
+        warnings=report.warnings,
+    )
+
+
+async def _execute_report(
+    *,
+    analyzer: GCPLogAccessAnalyzer,
+    project_id: str | None,
+    platforms: list[Platform],
+    regions: list[str] | None,
+    lookback_days: int,
+    log_scope: LogScope,
+    sort_by: SortOrder,
+    include_latest_log: bool,
+    output_format: OutputFormat,
+) -> ServiceLastAccessReportResponse | Response:
+    try:
+        report = await asyncio.to_thread(
+            analyzer.get_services_last_access,
+            project_id=project_id,
+            platforms=platforms,
+            regions=regions,
+            lookback_days=lookback_days,
+            log_scope=log_scope,
+            sort_by=sort_by,
+        )
+    except (ConfigurationError, ConfigLoadError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except AuthenticationError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Unexpected error generating last-access report")
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to generate service last-access report: {exc}",
+        ) from exc
+
+    if output_format == OutputFormat.CSV:
+        csv_body = render_report_csv(report)
+        filename = f"{report.project_id}_services_last_access.csv"
+        return Response(
+            content=csv_body,
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    return _to_response_model(report, include_latest_log=include_latest_log)
+
+
+@app.get("/", response_class=HTMLResponse, tags=["ui"], summary="Interactive service last-access dashboard")
+@app.get("/dashboard", response_class=HTMLResponse, tags=["ui"], include_in_schema=False)
+async def dashboard() -> HTMLResponse:
+    if not DASHBOARD_HTML_PATH.is_file():
+        raise HTTPException(status_code=404, detail="Dashboard template not found.")
+    return HTMLResponse(content=DASHBOARD_HTML_PATH.read_text(encoding="utf-8"))
+
+
+@app.get("/api/v1/info", tags=["meta"])
+async def api_info() -> dict[str, object]:
+    return {
+        "service": "GCP Service Last Access API",
+        "dashboard": "/",
+        "docs": "/docs",
+        "endpoints": {
+            "health": "/health",
+            "config_summary": "/api/v1/config-summary",
+            "all_services": "/api/v1/services/last-access",
+            "stream_services": "/api/v1/services/last-access/stream",
+            "cloud_run_only": "/api/v1/services/cloud-run/last-access",
+            "app_engine_only": "/api/v1/services/app-engine/last-access",
+        },
+    }
+
+
+@app.get("/api/v1/config-summary", tags=["meta"])
+async def config_summary() -> dict[str, object]:
+    """Return non-secret default configuration values for the web UI."""
+    return {
+        "project_id": APP_CONFIG.project_id,
+        "default_lookback_days": APP_CONFIG.default_lookback_days,
+        "cloud_run_regions": APP_CONFIG.cloud_run_regions or [],
+    }
+
+
+@app.get("/health", response_model=HealthResponse, tags=["meta"])
+async def health() -> HealthResponse:
+    return HealthResponse()
+
+
+@app.get(
+    "/api/v1/services/last-access",
+    response_model=ServiceLastAccessReportResponse,
+    responses={200: {"content": {"text/csv": {}}}},
+    tags=["services"],
+    summary="List Cloud Run & App Engine services with their last access dates",
+)
+async def get_all_services_last_access(
+    project_id: Annotated[
+        str | None,
+        Query(
+            description="Target GCP project ID. Defaults to project_id in config.json, GOOGLE_CLOUD_PROJECT, or credentials/ADC."
+        ),
+    ] = None,
+    platforms: Annotated[
+        list[Platform] | None,
+        Query(
+            description="Platforms to query (repeat param for multiple). Defaults to both cloud_run and app_engine."
+        ),
+    ] = None,
+    regions: Annotated[
+        list[str] | None,
+        Query(
+            description="Optional Cloud Run regions (comma-separated or repeated, e.g. us-central1,europe-west1)."
+        ),
+    ] = None,
+    lookback_days: Annotated[
+        int,
+        Query(
+            ge=1,
+            le=3650,
+            description="How many days back to search Cloud Logging (default bucket retention is usually 30 days).",
+        ),
+    ] = DEFAULT_LOOKBACK_DAYS,
+    log_scope: Annotated[
+        LogScope,
+        Query(
+            description="'requests' inspects HTTP access logs only; 'all' inspects any log entry for each service."
+        ),
+    ] = LogScope.REQUESTS,
+    sort_by: Annotated[
+        SortOrder,
+        Query(description="Sort order for returned services."),
+    ] = SortOrder.LAST_ACCESS_DESC,
+    include_latest_log: Annotated[
+        bool,
+        Query(description="Include HTTP method/status/URL details from the latest log entry."),
+    ] = True,
+    format: Annotated[
+        OutputFormat,
+        Query(description="Response format: 'json' (default) or downloadable 'csv'."),
+    ] = OutputFormat.JSON,
+    analyzer: GCPLogAccessAnalyzer = Depends(get_analyzer),
+) -> ServiceLastAccessReportResponse | Response:
+    selected_platforms = platforms or [Platform.CLOUD_RUN, Platform.APP_ENGINE]
+    return await _execute_report(
+        analyzer=analyzer,
+        project_id=project_id,
+        platforms=selected_platforms,
+        regions=regions,
+        lookback_days=lookback_days,
+        log_scope=log_scope,
+        sort_by=sort_by,
+        include_latest_log=include_latest_log,
+        output_format=format,
+    )
+
+
+@app.get(
+    "/api/v1/services/last-access/stream",
+    tags=["services"],
+    summary="Stream Cloud Run & App Engine services and last access dates incrementally (SSE)",
+)
+async def stream_all_services_last_access(
+    request: Request,
+    project_id: Annotated[str | None, Query()] = None,
+    platforms: Annotated[list[Platform] | None, Query()] = None,
+    regions: Annotated[list[str] | None, Query()] = None,
+    lookback_days: Annotated[int, Query(ge=1, le=3650)] = DEFAULT_LOOKBACK_DAYS,
+    log_scope: Annotated[LogScope, Query()] = LogScope.REQUESTS,
+    sort_by: Annotated[SortOrder, Query()] = SortOrder.LAST_ACCESS_DESC,
+    include_latest_log: Annotated[bool, Query()] = True,
+    analyzer: GCPLogAccessAnalyzer = Depends(get_analyzer),
+) -> StreamingResponse:
+    selected_platforms = platforms or [Platform.CLOUD_RUN, Platform.APP_ENGINE]
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue[tuple[str, dict[str, Any]] | None] = asyncio.Queue()
+    cancel_event = threading.Event()
+
+    def emit(event_name: str, payload: dict[str, Any]) -> None:
+        if not cancel_event.is_set():
+            loop.call_soon_threadsafe(queue.put_nowait, (event_name, payload))
+
+    def worker() -> None:
+        try:
+            analyzer.stream_services_last_access(
+                project_id=project_id,
+                platforms=selected_platforms,
+                regions=regions,
+                lookback_days=lookback_days,
+                log_scope=log_scope,
+                sort_by=sort_by,
+                include_latest_log=include_latest_log,
+                emit=emit,
+                cancel_event=cancel_event,
+            )
+        except (ConfigurationError, ConfigLoadError, AuthenticationError) as exc:
+            emit("error", {"detail": str(exc)})
+        except Exception as exc:
+            logger.exception("Unexpected error during streaming last-access report")
+            emit("error", {"detail": f"Failed to stream service last-access report: {exc}"})
+        finally:
+            loop.call_soon_threadsafe(queue.put_nowait, None)
+
+    worker_thread = threading.Thread(target=worker, daemon=True)
+    worker_thread.start()
+
+    async def event_generator():
+        try:
+            while True:
+                if await request.is_disconnected():
+                    cancel_event.set()
+                    break
+                try:
+                    item = await asyncio.wait_for(queue.get(), timeout=15.0)
+                except asyncio.TimeoutError:
+                    # Keep SSE connection alive across slow GCP API calls.
+                    yield ": keepalive\n\n"
+                    continue
+                if item is None:
+                    break
+                event_name, payload = item
+                yield f"event: {event_name}\ndata: {json.dumps(payload, default=str)}\n\n"
+        finally:
+            cancel_event.set()
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@app.get(
+    "/api/v1/services/cloud-run/last-access",
+    response_model=ServiceLastAccessReportResponse,
+    responses={200: {"content": {"text/csv": {}}}},
+    tags=["services"],
+    summary="List Cloud Run services with their last access dates",
+)
+async def get_cloud_run_last_access(
+    project_id: Annotated[str | None, Query()] = None,
+    regions: Annotated[list[str] | None, Query()] = None,
+    lookback_days: Annotated[int, Query(ge=1, le=3650)] = DEFAULT_LOOKBACK_DAYS,
+    log_scope: Annotated[LogScope, Query()] = LogScope.REQUESTS,
+    sort_by: Annotated[SortOrder, Query()] = SortOrder.LAST_ACCESS_DESC,
+    include_latest_log: Annotated[bool, Query()] = True,
+    format: Annotated[OutputFormat, Query()] = OutputFormat.JSON,
+    analyzer: GCPLogAccessAnalyzer = Depends(get_analyzer),
+) -> ServiceLastAccessReportResponse | Response:
+    return await _execute_report(
+        analyzer=analyzer,
+        project_id=project_id,
+        platforms=[Platform.CLOUD_RUN],
+        regions=regions,
+        lookback_days=lookback_days,
+        log_scope=log_scope,
+        sort_by=sort_by,
+        include_latest_log=include_latest_log,
+        output_format=format,
+    )
+
+
+@app.get(
+    "/api/v1/services/app-engine/last-access",
+    response_model=ServiceLastAccessReportResponse,
+    responses={200: {"content": {"text/csv": {}}}},
+    tags=["services"],
+    summary="List App Engine services with their last access dates",
+)
+async def get_app_engine_last_access(
+    project_id: Annotated[str | None, Query()] = None,
+    lookback_days: Annotated[int, Query(ge=1, le=3650)] = DEFAULT_LOOKBACK_DAYS,
+    log_scope: Annotated[LogScope, Query()] = LogScope.REQUESTS,
+    sort_by: Annotated[SortOrder, Query()] = SortOrder.LAST_ACCESS_DESC,
+    include_latest_log: Annotated[bool, Query()] = True,
+    format: Annotated[OutputFormat, Query()] = OutputFormat.JSON,
+    analyzer: GCPLogAccessAnalyzer = Depends(get_analyzer),
+) -> ServiceLastAccessReportResponse | Response:
+    return await _execute_report(
+        analyzer=analyzer,
+        project_id=project_id,
+        platforms=[Platform.APP_ENGINE],
+        regions=None,
+        lookback_days=lookback_days,
+        log_scope=log_scope,
+        sort_by=sort_by,
+        include_latest_log=include_latest_log,
+        output_format=format,
+    )
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    port = int(os.getenv("PORT") or "8080")
+    uvicorn.run("app:app", host="0.0.0.0", port=port)
