@@ -4,6 +4,14 @@ A FastAPI service that discovers **Google Cloud Run** and **Google App Engine** 
 
 The service itself is ready to deploy on **both Cloud Run** (`Dockerfile`) and **App Engine Standard** (`app.yaml`).
 
+## Documentation
+
+| Document | Markdown | Print-Ready PDF | Word (.docx) |
+| --- | --- | --- | --- |
+| **Technical Documentation** (with Architecture Diagram) | [docs/Technical_Documentation.md](docs/Technical_Documentation.md) | [docs/Technical_Documentation.pdf](docs/Technical_Documentation.pdf) | [docs/Technical_Documentation.docx](docs/Technical_Documentation.docx) |
+| **Functional Documentation** (Business Perspective) | [docs/Functional_Documentation.md](docs/Functional_Documentation.md) | [docs/Functional_Documentation.pdf](docs/Functional_Documentation.pdf) | [docs/Functional_Documentation.docx](docs/Functional_Documentation.docx) |
+| **System Architecture Diagram** | [docs/architecture_diagram.png](docs/architecture_diagram.png) | — | — |
+
 ## Features
 
 - **Dual-platform discovery**: Lists Cloud Run services (via `google-cloud-run` v2 across specified or auto-discovered regions) and App Engine services (via `google-cloud-appengine-admin` v1).

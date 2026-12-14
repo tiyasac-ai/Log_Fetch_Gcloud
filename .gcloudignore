@@ -15,5 +15,6 @@ Dockerfile
 .dockerignore
 .github/
 cloudbuild.yaml
+docs/
 README.md
 *.zip
