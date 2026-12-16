@@ -111,6 +111,7 @@ class DiscoveredService:
     url: str | None = None
     resource_name: str | None = None
     last_deployed_at: datetime | None = None
+    deployed_by: str | None = None
 
 
 @dataclass(frozen=True)
@@ -134,6 +135,7 @@ class ServiceAccessRecord:
     last_access_timestamp: datetime | None
     days_since_last_access: int | None
     last_deployed_at: datetime | None = None
+    deployed_by: str | None = None
     latest_log: LatestLogSummary | None = None
     log_fetch_error: str | None = None
 
@@ -696,6 +698,7 @@ def render_report_csv(report: ServiceAccessReport) -> str:
             "last_access_timestamp",
             "days_since_last_access",
             "url",
+            "deployed_by",
             "last_deployed_at",
             "latest_http_method",
             "latest_http_status",
@@ -716,6 +719,7 @@ def render_report_csv(report: ServiceAccessReport) -> str:
                 item.last_access_timestamp.isoformat() if item.last_access_timestamp else "",
                 "" if item.days_since_last_access is None else item.days_since_last_access,
                 item.url or "",
+                item.deployed_by or "",
                 item.last_deployed_at.isoformat() if item.last_deployed_at else "",
                 latest.http_method if latest and latest.http_method else "",
                 "" if not latest or latest.http_status is None else latest.http_status,
@@ -737,6 +741,7 @@ class GCPLogAccessAnalyzer:
         run_client: Any | None = None,
         appengine_services_client: Any | None = None,
         appengine_apps_client: Any | None = None,
+        appengine_versions_client: Any | None = None,
         logging_client: Any | None = None,
         credentials: Any | None = None,
         max_concurrency: int | None = None,
@@ -750,6 +755,8 @@ class GCPLogAccessAnalyzer:
         self._run_client = run_client
         self._appengine_services_client = appengine_services_client
         self._appengine_apps_client = appengine_apps_client
+        self._appengine_versions_client = appengine_versions_client
+        self._uses_injected_appengine_services_client = appengine_services_client is not None
         self._logging_client = logging_client
         self._credentials = credentials
         self._credentials_project_id: str | None = None
@@ -813,6 +820,19 @@ class GCPLogAccessAnalyzer:
                     kwargs = {"credentials": credentials} if credentials is not None else {}
                     self._appengine_apps_client = appengine_admin_v1.ApplicationsClient(**kwargs)
         return self._appengine_apps_client
+
+    def _get_appengine_versions_client(self) -> Any | None:
+        if self._appengine_versions_client is None:
+            if self._uses_injected_appengine_services_client:
+                return None
+            credentials, _ = self._get_credentials()
+            with self._client_lock:
+                if self._appengine_versions_client is None:
+                    from google.cloud import appengine_admin_v1
+
+                    kwargs = {"credentials": credentials} if credentials is not None else {}
+                    self._appengine_versions_client = appengine_admin_v1.VersionsClient(**kwargs)
+        return self._appengine_versions_client
 
     def _get_logging_client(self, project_id: str) -> Any:
         if self._logging_client is not None:
@@ -886,6 +906,14 @@ class GCPLogAccessAnalyzer:
             full_name = getattr(svc, "name", "")
             parsed_loc, service_name = parse_cloud_run_service_name(full_name)
             location = parsed_loc or fallback_region
+            annotations = getattr(svc, "annotations", None)
+            deployed_by = (
+                getattr(svc, "last_modifier", None)
+                or getattr(svc, "creator", None)
+                or (annotations.get("serving.knative.dev/lastModifier") if hasattr(annotations, "get") else None)
+                or (annotations.get("serving.knative.dev/creator") if hasattr(annotations, "get") else None)
+                or None
+            )
             services.append(
                 DiscoveredService(
                     platform=Platform.CLOUD_RUN,
@@ -894,6 +922,7 @@ class GCPLogAccessAnalyzer:
                     url=getattr(svc, "uri", None) or None,
                     resource_name=full_name or None,
                     last_deployed_at=to_utc_datetime(getattr(svc, "update_time", None)),
+                    deployed_by=str(deployed_by).strip() if deployed_by else None,
                 )
             )
         unreachable = list(getattr(pager, "unreachable", []) or [])
@@ -1034,6 +1063,7 @@ class GCPLogAccessAnalyzer:
             logger.debug("Could not fetch App Engine application metadata: %s", exc)
 
         discovered: list[DiscoveredService] = []
+        raw_services: list[tuple[str, str | None, str, dict[str, float]]] = []
         try:
             pager = _call_with_backoff(
                 lambda: services_client.list_services(request={"parent": f"apps/{project_id}"}),
@@ -1053,16 +1083,18 @@ class GCPLogAccessAnalyzer:
                     else:
                         url = f"https://{service_id}-dot-{default_hostname}"
 
-                discovered.append(
-                    DiscoveredService(
-                        platform=Platform.APP_ENGINE,
-                        service_name=service_id,
-                        location=app_location,
-                        url=url,
-                        resource_name=getattr(svc, "name", None) or f"apps/{project_id}/services/{service_id}",
-                        last_deployed_at=None,
-                    )
-                )
+                split = getattr(svc, "split", None)
+                raw_allocs = getattr(split, "allocations", None) or {}
+                allocations: dict[str, float] = {}
+                if hasattr(raw_allocs, "items"):
+                    for ver_id, weight in raw_allocs.items():
+                        try:
+                            allocations[str(ver_id)] = float(weight)
+                        except (TypeError, ValueError):
+                            continue
+
+                resource_name = getattr(svc, "name", None) or f"apps/{project_id}/services/{service_id}"
+                raw_services.append((service_id, url, resource_name, allocations))
         except Exception as exc:
             warnings.append(
                 f"Could not list App Engine services for project '{project_id}' "
@@ -1070,7 +1102,123 @@ class GCPLogAccessAnalyzer:
             )
             return [], warnings
 
+        deployer_map: dict[str, tuple[str | None, datetime | None]] = {}
+        if raw_services:
+            try:
+                versions_client = self._get_appengine_versions_client()
+            except AuthenticationError:
+                raise
+            except Exception as exc:
+                logger.debug("Could not initialize App Engine VersionsClient: %s", exc)
+                versions_client = None
+
+            if versions_client is not None:
+                workers = min(self.max_concurrency, len(raw_services))
+                with ThreadPoolExecutor(max_workers=workers) as executor:
+                    future_to_sid = {
+                        executor.submit(
+                            self._fetch_app_engine_version_deployer,
+                            versions_client,
+                            project_id,
+                            service_id,
+                            allocations,
+                        ): service_id
+                        for service_id, _, _, allocations in raw_services
+                    }
+                    for future in as_completed(future_to_sid):
+                        sid = future_to_sid[future]
+                        try:
+                            deployer_map[sid] = future.result()
+                        except Exception as exc:
+                            logger.debug(
+                                "Could not fetch App Engine version deployer for '%s': %s",
+                                sid,
+                                exc,
+                            )
+
+        for service_id, url, resource_name, _ in raw_services:
+            deployed_by, last_deployed_at = deployer_map.get(service_id, (None, None))
+            discovered.append(
+                DiscoveredService(
+                    platform=Platform.APP_ENGINE,
+                    service_name=service_id,
+                    location=app_location,
+                    url=url,
+                    resource_name=resource_name,
+                    last_deployed_at=last_deployed_at,
+                    deployed_by=deployed_by,
+                )
+            )
+
         return self._deduplicate_services(discovered), warnings
+
+    def _fetch_app_engine_version_deployer(
+        self,
+        versions_client: Any,
+        project_id: str,
+        service_id: str,
+        allocations: dict[str, float],
+    ) -> tuple[str | None, datetime | None]:
+        """Extract (deployed_by, last_deployed_at) from the active or newest App Engine version."""
+        # Fast path: inspect traffic-serving version(s) from split.allocations via get_version.
+        active_versions = [
+            ver_id
+            for ver_id, weight in sorted(
+                allocations.items(),
+                key=lambda kv: kv[1],
+                reverse=True,
+            )
+            if weight > 0
+        ]
+        best_version: Any | None = None
+        if active_versions and hasattr(versions_client, "get_version"):
+            candidates: list[tuple[float, datetime, Any]] = []
+            for ver_id in active_versions[:3]:
+                ver_name = f"apps/{project_id}/services/{service_id}/versions/{ver_id}"
+                try:
+                    ver = _call_with_backoff(
+                        lambda vn=ver_name: versions_client.get_version(
+                            request={"name": vn, "view": 0}
+                        ),
+                        operation=f"appengine.get_version({ver_name})",
+                        sleep_fn=self._sleep_fn,
+                    )
+                    created_at = to_utc_datetime(getattr(ver, "create_time", None)) or datetime.min.replace(
+                        tzinfo=timezone.utc
+                    )
+                    candidates.append((allocations.get(ver_id, 0.0), created_at, ver))
+                except Exception as exc:
+                    logger.debug("Could not fetch App Engine version '%s': %s", ver_name, exc)
+            if candidates:
+                candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                best_version = candidates[0][2]
+
+        # Fallback: list versions and select the most recently created version.
+        if best_version is None and hasattr(versions_client, "list_versions"):
+            parent = f"apps/{project_id}/services/{service_id}"
+            pager = _call_with_backoff(
+                lambda: versions_client.list_versions(request={"parent": parent, "view": 0}),
+                operation=f"appengine.list_versions({parent})",
+                sleep_fn=self._sleep_fn,
+            )
+            best_time = datetime.min.replace(tzinfo=timezone.utc)
+            for ver in pager:
+                ver_time = to_utc_datetime(getattr(ver, "create_time", None))
+                if best_version is None:
+                    best_version = ver
+                    if ver_time is not None:
+                        best_time = ver_time
+                elif ver_time is not None and ver_time > best_time:
+                    best_version = ver
+                    best_time = ver_time
+
+        if best_version is None:
+            return None, None
+
+        raw_creator = getattr(best_version, "created_by", None)
+        deployed_by = str(raw_creator).strip() if raw_creator else None
+        last_deployed_at = to_utc_datetime(getattr(best_version, "create_time", None))
+        return deployed_by, last_deployed_at
 
     def _fetch_logging_page(
         self,
@@ -1158,6 +1306,7 @@ class GCPLogAccessAnalyzer:
                 last_access_timestamp=summary.timestamp,
                 days_since_last_access=days_since,
                 last_deployed_at=service.last_deployed_at,
+                deployed_by=service.deployed_by,
                 latest_log=summary,
                 log_fetch_error=None,
             )
@@ -1170,6 +1319,7 @@ class GCPLogAccessAnalyzer:
             last_access_timestamp=None,
             days_since_last_access=None,
             last_deployed_at=service.last_deployed_at,
+            deployed_by=service.deployed_by,
             latest_log=None,
             log_fetch_error=error,
         )
@@ -1348,6 +1498,7 @@ class GCPLogAccessAnalyzer:
             "last_access_timestamp": None,
             "days_since_last_access": None,
             "last_deployed_at": svc.last_deployed_at.isoformat() if svc.last_deployed_at else None,
+            "deployed_by": svc.deployed_by,
             "latest_log": None,
             "log_fetch_error": None,
             "status": "pending",
@@ -1381,6 +1532,7 @@ class GCPLogAccessAnalyzer:
             ),
             "days_since_last_access": rec.days_since_last_access,
             "last_deployed_at": rec.last_deployed_at.isoformat() if rec.last_deployed_at else None,
+            "deployed_by": rec.deployed_by,
             "latest_log": latest_dict,
             "log_fetch_error": rec.log_fetch_error,
             "status": "checked",

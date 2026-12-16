@@ -796,7 +796,7 @@
     <section class="controls-card" aria-label="Filters">
       <div class="field grow">
         <label for="searchInput">Search Services</label>
-        <input id="searchInput" type="search" placeholder="Filter by service name, region, or URL..." />
+        <input id="searchInput" type="search" placeholder="Filter by service name, deployer, region, or URL..." />
       </div>
       <div class="field">
         <label for="projectInput">GCP Project ID</label>
@@ -893,6 +893,7 @@
               <th>Service</th>
               <th>Platform</th>
               <th>Location</th>
+              <th>Deployed By</th>
               <th>Latest Access Date</th>
               <th>Latest Request</th>
               <th>Quick Links</th>
@@ -1180,7 +1181,7 @@
         if (statusFilter === "idle" && (svc.status !== "checked" || svc.last_access_date)) continue;
         if (statusFilter === "pending" && svc.status === "checked") continue;
         if (search) {
-          const hay = `${svc.service_name} ${svc.location || ""} ${svc.url || ""} ${svc.platform}`.toLowerCase();
+          const hay = `${svc.service_name} ${svc.deployed_by || ""} ${svc.location || ""} ${svc.url || ""} ${svc.platform}`.toLowerCase();
           if (!hay.includes(search)) continue;
         }
         matched.push(svc);
@@ -1273,6 +1274,7 @@
               </td>
               <td>${platformBadge}</td>
               <td><span class="mono">${escapeHtml(svc.location || "—")}</span></td>
+              <td><span class="mono" style="display: inline-block; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="${escapeHtml(svc.deployed_by || "")}">${escapeHtml(svc.deployed_by || "—")}</span></td>
               <td>${dateHtml}</td>
               <td>${reqHtml}</td>
               <td>
@@ -1343,6 +1345,10 @@
             <li class="detail-row">
               <span class="detail-key">Days Since Last Access</span>
               <span class="detail-val">${svc.days_since_last_access != null ? escapeHtml(svc.days_since_last_access) : "—"}</span>
+            </li>
+            <li class="detail-row">
+              <span class="detail-key">Deployed By</span>
+              <span class="detail-val mono">${escapeHtml(svc.deployed_by || "—")}</span>
             </li>
             <li class="detail-row">
               <span class="detail-key">Last Deployed</span>
@@ -1447,6 +1453,7 @@
         location: svc.location || null,
         url: svc.url || null,
         last_deployed_at: svc.last_deployed_at || null,
+        deployed_by: svc.deployed_by || null,
       };
     }
 
@@ -1666,6 +1673,7 @@
         "last_access_timestamp",
         "days_since_last_access",
         "url",
+        "deployed_by",
         "last_deployed_at",
         "latest_http_method",
         "latest_http_status",
@@ -1686,6 +1694,7 @@
             item.last_access_timestamp || "",
             item.days_since_last_access == null ? "" : item.days_since_last_access,
             item.url || "",
+            item.deployed_by || "",
             item.last_deployed_at || "",
             latest && latest.http_method ? latest.http_method : "",
             latest && latest.http_status != null ? latest.http_status : "",

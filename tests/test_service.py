@@ -90,6 +90,21 @@ class _FakeAppEngineAppsClient:
         )
 
 
+class _FakeAppEngineVersionsClient:
+    def __init__(self, by_name: dict[str, Any] | None = None, by_parent: dict[str, list] | None = None):
+        self.by_name = by_name or {}
+        self.by_parent = by_parent or {}
+
+    def get_version(self, request: dict):
+        name = request["name"]
+        if name not in self.by_name:
+            raise KeyError(f"Version not found: {name}")
+        return self.by_name[name]
+
+    def list_versions(self, request: dict):
+        return list(self.by_parent.get(request["parent"], []))
+
+
 class _FakeLoggingClient:
     def __init__(self, entries_by_service: dict[str, list], fail_once_for: set[str] | None = None):
         self.entries_by_service = entries_by_service
@@ -526,6 +541,133 @@ class AnalyzerEndToEndTests(unittest.TestCase):
         self.assertEqual(by_name["svc-a"]["status"], "checked")
         self.assertIsNone(by_name["svc-b"]["last_access_date"])
         self.assertEqual(by_name["svc-b"]["status"], "checked")
+
+    def test_deployed_by_extracted_for_cloud_run_and_app_engine_and_exported_to_csv(self):
+        run_client = _FakeRunClient(
+            by_parent={
+                "projects/demo-proj/locations/-": [
+                    SimpleNamespace(
+                        name="projects/demo-proj/locations/us-central1/services/billing-api",
+                        uri="https://billing-uc.a.run.app",
+                        update_time=datetime(2026, 12, 1, 10, 0, 0, tzinfo=timezone.utc),
+                        creator="creator@example.com",
+                        last_modifier="deployer@example.com",
+                    ),
+                    SimpleNamespace(
+                        name="projects/demo-proj/locations/us-central1/services/legacy-api",
+                        uri="https://legacy-uc.a.run.app",
+                        update_time=datetime(2026, 11, 15, 8, 0, 0, tzinfo=timezone.utc),
+                        creator="founder@example.com",
+                        last_modifier="",
+                    ),
+                ]
+            }
+        )
+        ae_services_client = _FakeAppEngineServicesClient(
+            services=[
+                SimpleNamespace(
+                    id="default",
+                    name="apps/demo-proj/services/default",
+                    split=SimpleNamespace(allocations={"v2": 1.0}),
+                ),
+                SimpleNamespace(
+                    id="worker",
+                    name="apps/demo-proj/services/worker",
+                    split=SimpleNamespace(allocations={}),
+                ),
+            ]
+        )
+        ae_versions_client = _FakeAppEngineVersionsClient(
+            by_name={
+                "apps/demo-proj/services/default/versions/v2": SimpleNamespace(
+                    id="v2",
+                    created_by="gae-deployer@example.com",
+                    create_time=datetime(2026, 12, 5, 14, 30, 0, tzinfo=timezone.utc),
+                )
+            },
+            by_parent={
+                "apps/demo-proj/services/worker": [
+                    SimpleNamespace(
+                        id="v1",
+                        created_by="old-deployer@example.com",
+                        create_time=datetime(2026, 10, 1, 12, 0, 0, tzinfo=timezone.utc),
+                    ),
+                    SimpleNamespace(
+                        id="v3",
+                        created_by="worker-ci@demo-proj.iam.gserviceaccount.com",
+                        create_time=datetime(2026, 12, 7, 9, 0, 0, tzinfo=timezone.utc),
+                    ),
+                ]
+            },
+        )
+        logging_client = _FakeLoggingClient(entries_by_service={})
+
+        analyzer = GCPLogAccessAnalyzer(
+            config=AppConfig(project_id="demo-proj"),
+            run_client=run_client,
+            appengine_services_client=ae_services_client,
+            appengine_apps_client=_FakeAppEngineAppsClient(),
+            appengine_versions_client=ae_versions_client,
+            logging_client=logging_client,
+            logging_min_interval_seconds=0.0,
+            now_fn=lambda: self.fixed_now,
+            sleep_fn=lambda _: None,
+        )
+
+        # Verify full report + CSV export includes deployed_by for both platforms
+        report = analyzer.get_services_last_access(project_id="demo-proj")
+        by_name = {s.service_name: s for s in report.services}
+        self.assertEqual(by_name["billing-api"].deployed_by, "deployer@example.com")
+        self.assertEqual(by_name["legacy-api"].deployed_by, "founder@example.com")
+        self.assertEqual(by_name["default"].deployed_by, "gae-deployer@example.com")
+        self.assertEqual(
+            by_name["default"].last_deployed_at,
+            datetime(2026, 12, 5, 14, 30, 0, tzinfo=timezone.utc),
+        )
+        self.assertEqual(
+            by_name["worker"].deployed_by,
+            "worker-ci@demo-proj.iam.gserviceaccount.com",
+        )
+
+        csv_text = render_report_csv(report)
+        reader = csv.DictReader(io.StringIO(csv_text))
+        self.assertIn("deployed_by", reader.fieldnames or [])
+        csv_by_name = {row["service_name"]: row for row in reader}
+        self.assertEqual(csv_by_name["billing-api"]["deployed_by"], "deployer@example.com")
+        self.assertEqual(csv_by_name["legacy-api"]["deployed_by"], "founder@example.com")
+        self.assertEqual(csv_by_name["default"]["deployed_by"], "gae-deployer@example.com")
+        self.assertEqual(
+            csv_by_name["worker"]["deployed_by"],
+            "worker-ci@demo-proj.iam.gserviceaccount.com",
+        )
+
+        # Verify stateless discover + check-logs preserves deployed_by end-to-end
+        discovered = analyzer.discover_services(project_id="demo-proj")
+        disc_by_name = {s["service_name"]: s for s in discovered["services"]}
+        self.assertEqual(disc_by_name["billing-api"]["deployed_by"], "deployer@example.com")
+        self.assertEqual(disc_by_name["default"]["deployed_by"], "gae-deployer@example.com")
+
+        step = analyzer.check_services_logs_step(
+            project_id="demo-proj",
+            platform=Platform.APP_ENGINE,
+            services=[
+                DiscoveredService(
+                    platform=Platform.APP_ENGINE,
+                    service_name="default",
+                    location="us-central",
+                    url=disc_by_name["default"]["url"],
+                    deployed_by=disc_by_name["default"]["deployed_by"],
+                )
+            ],
+        )
+        self.assertEqual(step["resolved"][0]["deployed_by"], "gae-deployer@example.com")
+
+        # Verify dashboard HTML wires deployed_by into CSV export & UI
+        html = (Path(__file__).resolve().parent.parent / "templates" / "index.html").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('"deployed_by"', html)
+        self.assertIn("item.deployed_by", html)
 
     def test_stream_services_last_access_emits_incremental_events(self):
         run_client = _FakeRunClient(

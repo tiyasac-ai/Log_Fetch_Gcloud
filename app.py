@@ -83,6 +83,10 @@ class ServiceLastAccessItem(BaseModel):
         description="Whole days elapsed since the latest matching log entry.",
     )
     last_deployed_at: datetime | None = None
+    deployed_by: str | None = Field(
+        default=None,
+        description="Principal/email that last deployed or modified the service.",
+    )
     latest_log: LatestLogResponse | None = None
     log_fetch_error: str | None = None
 
@@ -113,6 +117,7 @@ class CheckLogsServiceInput(BaseModel):
     location: str | None = None
     url: str | None = None
     last_deployed_at: datetime | None = None
+    deployed_by: str | None = None
 
 
 class CheckLogsBatchRequest(BaseModel):
@@ -169,6 +174,7 @@ def _to_response_model(
                 last_access_timestamp=svc.last_access_timestamp,
                 days_since_last_access=svc.days_since_last_access,
                 last_deployed_at=svc.last_deployed_at,
+                deployed_by=svc.deployed_by,
                 latest_log=latest_log,
                 log_fetch_error=svc.log_fetch_error,
             )
@@ -483,6 +489,7 @@ async def check_services_logs_batch(
             location=item.location,
             url=item.url,
             last_deployed_at=to_utc_datetime(item.last_deployed_at),
+            deployed_by=item.deployed_by,
         )
         for item in payload.services
     ]
