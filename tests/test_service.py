@@ -9,7 +9,7 @@ import os
 import py_compile
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -25,9 +25,12 @@ from gcp_service import (
     SortOrder,
     build_batch_log_filter,
     build_log_filter,
+    check_runtime_eos_vulnerability,
     extract_latest_log_summary,
     load_gcp_credentials,
+    normalize_container_image_uri,
     parse_cloud_run_service_name,
+    parse_container_analysis_occurrences,
     parse_regions_input,
     render_report_csv,
     resolve_project_id,
@@ -65,6 +68,17 @@ class _FakeRunClient:
         if self.reject_wildcard and parent.endswith("/locations/-"):
             raise _InvalidArgument("Wildcard '-' location is not supported.")
         return _FakePager(self.by_parent.get(parent, []))
+
+
+class _FakeRunRevisionsClient:
+    def __init__(self, by_name: dict[str, Any]):
+        self.by_name = by_name
+
+    def get_revision(self, request: dict):
+        name = request["name"]
+        if name not in self.by_name:
+            raise KeyError(f"Revision not found: {name}")
+        return self.by_name[name]
 
 
 class _FakeAppEngineServicesClient:
@@ -668,6 +682,302 @@ class AnalyzerEndToEndTests(unittest.TestCase):
         )
         self.assertIn('"deployed_by"', html)
         self.assertIn("item.deployed_by", html)
+
+    def test_vulnerability_helpers_normalize_parse_and_eos(self):
+        self.assertEqual(
+            normalize_container_image_uri(
+                "us-central1-docker.pkg.dev/demo-proj/repo/api@sha256:abc",
+                "fallback-proj",
+            ),
+            ("https://us-central1-docker.pkg.dev/demo-proj/repo/api@sha256:abc", "demo-proj"),
+        )
+        self.assertEqual(
+            normalize_container_image_uri("gcr.io/other-proj/worker@sha256:def", "demo-proj"),
+            ("https://gcr.io/other-proj/worker@sha256:def", "other-proj"),
+        )
+        self.assertIsNone(normalize_container_image_uri("nginx:latest", "demo-proj"))
+
+        findings = parse_container_analysis_occurrences(
+            [
+                {
+                    "noteName": "projects/goog-vulnz/notes/CVE-2025-0001",
+                    "vulnerability": {
+                        "effectiveSeverity": "CRITICAL",
+                        "cvssScore": 9.8,
+                        "packageIssue": [
+                            {
+                                "affectedPackage": "openssl",
+                                "affectedVersion": {"fullName": "3.0.11"},
+                                "fixedVersion": {"fullName": "3.0.13"},
+                            }
+                        ],
+                    },
+                },
+                {
+                    "noteName": "projects/goog-vulnz/notes/CVE-2025-0002",
+                    "vulnerability": {
+                        "severity": "HIGH",
+                        "cvssv3": {"baseScore": 7.5},
+                        "packageIssue": [
+                            {
+                                "affectedLocation": {
+                                    "package": "urllib3",
+                                    "version": {"name": "1.26.5"},
+                                },
+                                "fixedLocation": {
+                                    "package": "urllib3",
+                                    "version": {"name": "1.26.19"},
+                                },
+                            }
+                        ],
+                    },
+                },
+            ],
+            service_version="billing-00012-abc",
+        )
+        self.assertEqual(len(findings), 2)
+        self.assertEqual(findings[0].id, "CVE-2025-0001")
+        self.assertEqual(findings[0].package, "openssl")
+        self.assertEqual(findings[0].affected_version, "3.0.11")
+        self.assertEqual(findings[0].fixed_version, "3.0.13")
+        self.assertEqual(findings[1].package, "urllib3")
+        self.assertEqual(findings[1].affected_version, "1.26.5")
+
+        eos = check_runtime_eos_vulnerability("python39", "v1 (python39)", date(2026, 12, 18))
+        self.assertIsNotNone(eos)
+        assert eos is not None
+        self.assertEqual(eos.severity, "HIGH")
+        self.assertEqual(eos.id, "EOS_RUNTIME:python39")
+        self.assertIsNone(
+            check_runtime_eos_vulnerability("python312", "v2 (python312)", date(2026, 12, 18))
+        )
+
+    def test_vulnerabilities_end_to_end_cloud_run_app_engine_and_csv_and_ui_sorting(self):
+        img_vuln = "us-central1-docker.pkg.dev/demo-proj/repo/billing@sha256:1111"
+        img_clean = "us-central1-docker.pkg.dev/demo-proj/repo/clean@sha256:2222"
+        img_ae_flex = "gcr.io/demo-proj/flex-app@sha256:3333"
+
+        run_client = _FakeRunClient(
+            by_parent={
+                "projects/demo-proj/locations/-": [
+                    SimpleNamespace(
+                        name="projects/demo-proj/locations/us-central1/services/billing-api",
+                        uri="https://billing-uc.a.run.app",
+                        update_time=datetime(2026, 12, 10, 10, 0, 0, tzinfo=timezone.utc),
+                        last_modifier="alice@example.com",
+                        traffic_statuses=[
+                            SimpleNamespace(
+                                percent=80,
+                                revision="projects/demo-proj/locations/us-central1/services/billing-api/revisions/billing-api-00012-abc",
+                            ),
+                            SimpleNamespace(
+                                percent=20,
+                                revision="projects/demo-proj/locations/us-central1/services/billing-api/revisions/billing-api-00011-xyz",
+                            ),
+                        ],
+                        template=SimpleNamespace(
+                            containers=[SimpleNamespace(image="us-central1-docker.pkg.dev/demo-proj/repo/billing:latest")]
+                        ),
+                    ),
+                    SimpleNamespace(
+                        name="projects/demo-proj/locations/us-central1/services/healthy-api",
+                        uri="https://healthy-uc.a.run.app",
+                        update_time=datetime(2026, 12, 12, 10, 0, 0, tzinfo=timezone.utc),
+                        last_modifier="bob@example.com",
+                        latest_ready_revision="projects/demo-proj/locations/us-central1/services/healthy-api/revisions/healthy-api-00003-ok",
+                        template=SimpleNamespace(
+                            containers=[SimpleNamespace(image=img_clean)]
+                        ),
+                    ),
+                ]
+            }
+        )
+        run_revisions_client = _FakeRunRevisionsClient(
+            by_name={
+                "projects/demo-proj/locations/us-central1/services/billing-api/revisions/billing-api-00012-abc": SimpleNamespace(
+                    containers=[SimpleNamespace(image=img_vuln)]
+                ),
+                "projects/demo-proj/locations/us-central1/services/billing-api/revisions/billing-api-00011-xyz": SimpleNamespace(
+                    containers=[SimpleNamespace(image=img_clean)]
+                ),
+            }
+        )
+        ae_services_client = _FakeAppEngineServicesClient(
+            services=[
+                SimpleNamespace(
+                    id="default",
+                    name="apps/demo-proj/services/default",
+                    split=SimpleNamespace(allocations={"v-old": 0.5, "v-new": 0.5}),
+                ),
+                SimpleNamespace(
+                    id="flex-svc",
+                    name="apps/demo-proj/services/flex-svc",
+                    split=SimpleNamespace(allocations={"v-flex": 1.0}),
+                ),
+            ]
+        )
+        ae_versions_client = _FakeAppEngineVersionsClient(
+            by_name={
+                "apps/demo-proj/services/default/versions/v-old": SimpleNamespace(
+                    id="v-old",
+                    runtime="python39",
+                    created_by="legacy@example.com",
+                    create_time=datetime(2025, 1, 1, 0, 0, 0, tzinfo=timezone.utc),
+                ),
+                "apps/demo-proj/services/default/versions/v-new": SimpleNamespace(
+                    id="v-new",
+                    runtime="python312",
+                    created_by="modern@example.com",
+                    create_time=datetime(2026, 12, 1, 0, 0, 0, tzinfo=timezone.utc),
+                ),
+                "apps/demo-proj/services/flex-svc/versions/v-flex": SimpleNamespace(
+                    id="v-flex",
+                    runtime="custom",
+                    created_by="flex@example.com",
+                    create_time=datetime(2026, 12, 5, 0, 0, 0, tzinfo=timezone.utc),
+                    deployment=SimpleNamespace(
+                        container=SimpleNamespace(image=img_ae_flex)
+                    ),
+                ),
+            }
+        )
+
+        def fake_vuln_fetcher(registry_project: str, resource_url: str) -> list[dict]:
+            if resource_url == f"https://{img_vuln}":
+                return [
+                    {
+                        "noteName": "projects/goog-vulnz/notes/CVE-2025-1001",
+                        "vulnerability": {
+                            "effectiveSeverity": "CRITICAL",
+                            "cvssScore": 9.8,
+                            "packageIssue": [
+                                {
+                                    "affectedPackage": "openssl",
+                                    "affectedVersion": {"fullName": "3.0.11"},
+                                    "fixedVersion": {"fullName": "3.0.13"},
+                                }
+                            ],
+                        },
+                    },
+                    {
+                        "noteName": "projects/goog-vulnz/notes/CVE-2025-1002",
+                        "vulnerability": {
+                            "effectiveSeverity": "HIGH",
+                            "cvssScore": 7.4,
+                            "packageIssue": [
+                                {
+                                    "affectedPackage": "zlib",
+                                    "affectedVersion": {"fullName": "1.2.11"},
+                                }
+                            ],
+                        },
+                    },
+                ]
+            if resource_url == f"https://{img_ae_flex}":
+                return [
+                    {
+                        "noteName": "projects/goog-vulnz/notes/CVE-2025-2001",
+                        "vulnerability": {
+                            "effectiveSeverity": "MEDIUM",
+                            "cvssScore": 5.3,
+                            "packageIssue": [
+                                {
+                                    "affectedPackage": "curl",
+                                    "affectedVersion": {"fullName": "7.88.1"},
+                                }
+                            ],
+                        },
+                    }
+                ]
+            return []
+
+        analyzer = GCPLogAccessAnalyzer(
+            config=AppConfig(project_id="demo-proj"),
+            run_client=run_client,
+            run_revisions_client=run_revisions_client,
+            appengine_services_client=ae_services_client,
+            appengine_apps_client=_FakeAppEngineAppsClient(),
+            appengine_versions_client=ae_versions_client,
+            logging_client=_FakeLoggingClient(entries_by_service={}),
+            vulnerability_fetcher=fake_vuln_fetcher,
+            logging_min_interval_seconds=0.0,
+            now_fn=lambda: datetime(2026, 12, 18, 12, 0, 0, tzinfo=timezone.utc),
+            sleep_fn=lambda _: None,
+        )
+
+        report = analyzer.get_services_last_access(project_id="demo-proj")
+        self.assertEqual(report.summary.services_with_vulnerabilities, 3)
+        self.assertEqual(report.summary.total_vulnerabilities, 4)
+
+        by_name = {s.service_name: s for s in report.services}
+
+        # Cloud Run billing-api: only billing-api-00012-abc has the 2 CVEs; 00011-xyz is clean
+        self.assertTrue(by_name["billing-api"].has_vulnerabilities)
+        self.assertEqual(by_name["billing-api"].vulnerability_count, 2)
+        self.assertEqual(by_name["billing-api"].vulnerable_versions, ("billing-api-00012-abc",))
+        self.assertEqual(
+            by_name["billing-api"].vulnerability_severity_counts,
+            {"CRITICAL": 1, "HIGH": 1},
+        )
+
+        # Cloud Run healthy-api: scanned clean
+        self.assertFalse(by_name["healthy-api"].has_vulnerabilities)
+        self.assertEqual(by_name["healthy-api"].vulnerability_count, 0)
+        self.assertEqual(by_name["healthy-api"].vulnerable_versions, ())
+        self.assertEqual(by_name["healthy-api"].vulnerability_scan_status, "scanned")
+
+        # App Engine default: v-old (python39 EOS) flagged; v-new (python312) clean
+        self.assertTrue(by_name["default"].has_vulnerabilities)
+        self.assertEqual(by_name["default"].vulnerability_count, 1)
+        self.assertEqual(by_name["default"].vulnerable_versions, ("v-old (python39)",))
+
+        # App Engine Flex containerized version: 1 CVE from Container Analysis
+        self.assertTrue(by_name["flex-svc"].has_vulnerabilities)
+        self.assertEqual(by_name["flex-svc"].vulnerability_count, 1)
+        self.assertEqual(by_name["flex-svc"].vulnerable_versions, ("v-flex (custom)",))
+
+        # Verify CSV export columns & values
+        csv_text = render_report_csv(report)
+        reader = csv.DictReader(io.StringIO(csv_text))
+        for col in (
+            "has_vulnerabilities",
+            "vulnerability_count",
+            "vulnerable_versions",
+            "vulnerability_scan_status",
+        ):
+            self.assertIn(col, reader.fieldnames or [])
+        csv_rows = {row["service_name"]: row for row in reader}
+        self.assertEqual(csv_rows["billing-api"]["has_vulnerabilities"], "Yes")
+        self.assertEqual(csv_rows["billing-api"]["vulnerability_count"], "2")
+        self.assertEqual(csv_rows["billing-api"]["vulnerable_versions"], "billing-api-00012-abc")
+        self.assertEqual(csv_rows["healthy-api"]["has_vulnerabilities"], "No")
+        self.assertEqual(csv_rows["healthy-api"]["vulnerability_count"], "0")
+        self.assertEqual(csv_rows["healthy-api"]["vulnerable_versions"], "")
+        self.assertEqual(csv_rows["default"]["has_vulnerabilities"], "Yes")
+        self.assertEqual(csv_rows["default"]["vulnerable_versions"], "v-old (python39)")
+        self.assertEqual(csv_rows["flex-svc"]["vulnerable_versions"], "v-flex (custom)")
+
+        # Verify dashboard HTML includes vulnerability columns, CSV headers, and per-column sort icons
+        html = (Path(__file__).resolve().parent.parent / "templates" / "index.html").read_text(
+            encoding="utf-8"
+        )
+        for col in (
+            "service_name",
+            "platform",
+            "location",
+            "deployed_by",
+            "has_vulnerabilities",
+            "vulnerability_count",
+            "vulnerable_versions",
+            "last_access_timestamp",
+            "latest_request",
+        ):
+            self.assertIn(f'data-sort-col="{col}"', html)
+        self.assertIn("sort-up", html)
+        self.assertIn("sort-down", html)
+        self.assertIn('"has_vulnerabilities"', html)
+        self.assertIn('"vulnerability_count"', html)
+        self.assertIn('"vulnerable_versions"', html)
 
     def test_stream_services_last_access_emits_incremental_events(self):
         run_client = _FakeRunClient(

@@ -56,7 +56,7 @@
     }
 
     .topbar-inner {
-      max-width: 1320px;
+      max-width: 1540px;
       margin: 0 auto;
       padding: 16px 24px;
       display: flex;
@@ -175,14 +175,14 @@
     }
 
     .container {
-      max-width: 1320px;
+      max-width: 1540px;
       margin: 0 auto;
       padding: 24px;
     }
 
     .kpi-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
       gap: 14px;
       margin-bottom: 20px;
     }
@@ -430,7 +430,7 @@
     }
 
     thead th {
-      padding: 11px 16px;
+      padding: 10px 14px;
       font-size: 11px;
       font-weight: 700;
       text-transform: uppercase;
@@ -439,6 +439,169 @@
       background: var(--surface-subtle);
       border-bottom: 1px solid var(--border);
       white-space: nowrap;
+      user-select: none;
+    }
+
+    thead th.sortable {
+      padding: 0;
+    }
+
+    .th-sort-btn {
+      width: 100%;
+      display: inline-flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 7px;
+      padding: 11px 14px;
+      border: none;
+      background: transparent;
+      color: inherit;
+      font: inherit;
+      letter-spacing: inherit;
+      text-transform: inherit;
+      cursor: pointer;
+      transition: background 0.12s, color 0.12s;
+    }
+
+    .th-sort-btn:hover {
+      background: #e2e8f0;
+      color: var(--text);
+    }
+
+    .th-sort-btn:focus-visible {
+      outline: 2px solid var(--primary);
+      outline-offset: -2px;
+    }
+
+    thead th.sorted-asc .th-sort-btn,
+    thead th.sorted-desc .th-sort-btn {
+      color: var(--primary);
+      background: #eaf1fe;
+    }
+
+    .sort-icons {
+      display: inline-flex;
+      flex-direction: column;
+      line-height: 0.72;
+      font-size: 8px;
+      gap: 1px;
+      flex-shrink: 0;
+    }
+
+    .sort-icons .sort-up,
+    .sort-icons .sort-down {
+      color: var(--text-muted);
+      opacity: 0.35;
+      transition: opacity 0.12s, color 0.12s;
+    }
+
+    thead th.sorted-asc .sort-icons .sort-up {
+      color: var(--primary);
+      opacity: 1;
+    }
+
+    thead th.sorted-asc .sort-icons .sort-down {
+      opacity: 0.2;
+    }
+
+    thead th.sorted-desc .sort-icons .sort-down {
+      color: var(--primary);
+      opacity: 1;
+    }
+
+    thead th.sorted-desc .sort-icons .sort-up {
+      opacity: 0.2;
+    }
+
+    .vuln-count-cell {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .vuln-count-num {
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      color: var(--text);
+    }
+
+    .vuln-count-num.danger { color: var(--err-text); }
+    .vuln-count-num.clean { color: var(--ok-text); }
+    .vuln-count-num.muted { color: var(--text-muted); font-weight: 500; }
+
+    .sev-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+    }
+
+    .sev-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 6px;
+      border-radius: 4px;
+      font-size: 10.5px;
+      font-weight: 700;
+      letter-spacing: 0.02em;
+      white-space: nowrap;
+    }
+
+    .sev-critical { background: #7f1d1d; color: #fff; }
+    .sev-high { background: var(--err-bg); color: var(--err-text); }
+    .sev-medium { background: var(--warn-bg); color: var(--warn-text); }
+    .sev-low { background: #e0f2fe; color: #0369a1; }
+    .sev-unknown { background: var(--idle-bg); color: var(--idle-text); }
+
+    .ver-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      max-width: 240px;
+    }
+
+    .ver-chip {
+      display: inline-block;
+      padding: 2px 7px;
+      border-radius: 6px;
+      background: #fef2f2;
+      border: 1px solid #fecaca;
+      color: #991b1b;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 11px;
+      max-width: 225px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .vuln-findings-list {
+      max-height: 290px;
+      overflow-y: auto;
+    }
+
+    .vuln-finding-row {
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+      font-size: 12.5px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .vuln-finding-row:last-child { border-bottom: none; }
+
+    .vuln-finding-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .vuln-finding-meta {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      word-break: break-word;
     }
 
     tbody tr {
@@ -791,12 +954,17 @@
         <div id="kpiIdle" class="kpi-value">0</div>
         <div class="kpi-hint">Confirmed idle in window</div>
       </div>
+      <div class="kpi-card" data-kpi="vulnerable" title="Filter to services with detected vulnerabilities">
+        <div class="kpi-label">Vulnerable Services</div>
+        <div id="kpiVulnerable" class="kpi-value" style="color: var(--err-text);">0</div>
+        <div id="kpiTotalVulnsHint" class="kpi-hint">0 total findings</div>
+      </div>
     </section>
 
     <section class="controls-card" aria-label="Filters">
       <div class="field grow">
         <label for="searchInput">Search Services</label>
-        <input id="searchInput" type="search" placeholder="Filter by service name, deployer, region, or URL..." />
+        <input id="searchInput" type="search" placeholder="Filter by service, deployer, version, CVE, or region..." />
       </div>
       <div class="field">
         <label for="projectInput">GCP Project ID</label>
@@ -817,6 +985,15 @@
           <option value="active">Accessed Recently</option>
           <option value="idle">No Recent Access</option>
           <option value="pending">Still Checking</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="vulnSelect">Vulnerabilities</label>
+        <select id="vulnSelect">
+          <option value="all">All Services</option>
+          <option value="vulnerable">Has Vulnerabilities</option>
+          <option value="clean">Clean (0 Vulns)</option>
+          <option value="unknown">Not Scanned / N/A</option>
         </select>
       </div>
       <div class="field">
@@ -841,7 +1018,9 @@
         <select id="sortSelect">
           <option value="last_access_desc" selected>Most Recent First</option>
           <option value="last_access_asc">Stale / Idle First</option>
+          <option value="vuln_desc">Most Vulnerable First</option>
           <option value="name">Name (A–Z)</option>
+          <option value="custom" hidden>Custom (Column)</option>
         </select>
       </div>
     </section>
@@ -890,12 +1069,60 @@
         <table>
           <thead>
             <tr>
-              <th>Service</th>
-              <th>Platform</th>
-              <th>Location</th>
-              <th>Deployed By</th>
-              <th>Latest Access Date</th>
-              <th>Latest Request</th>
+              <th class="sortable" data-sort-col="service_name" aria-sort="none">
+                <button class="th-sort-btn" type="button">
+                  <span>Service</span>
+                  <span class="sort-icons" aria-hidden="true"><span class="sort-up">▲</span><span class="sort-down">▼</span></span>
+                </button>
+              </th>
+              <th class="sortable" data-sort-col="platform" aria-sort="none">
+                <button class="th-sort-btn" type="button">
+                  <span>Platform</span>
+                  <span class="sort-icons" aria-hidden="true"><span class="sort-up">▲</span><span class="sort-down">▼</span></span>
+                </button>
+              </th>
+              <th class="sortable" data-sort-col="location" aria-sort="none">
+                <button class="th-sort-btn" type="button">
+                  <span>Location</span>
+                  <span class="sort-icons" aria-hidden="true"><span class="sort-up">▲</span><span class="sort-down">▼</span></span>
+                </button>
+              </th>
+              <th class="sortable" data-sort-col="deployed_by" aria-sort="none">
+                <button class="th-sort-btn" type="button">
+                  <span>Deployed By</span>
+                  <span class="sort-icons" aria-hidden="true"><span class="sort-up">▲</span><span class="sort-down">▼</span></span>
+                </button>
+              </th>
+              <th class="sortable" data-sort-col="has_vulnerabilities" aria-sort="none">
+                <button class="th-sort-btn" type="button">
+                  <span>Vulnerable</span>
+                  <span class="sort-icons" aria-hidden="true"><span class="sort-up">▲</span><span class="sort-down">▼</span></span>
+                </button>
+              </th>
+              <th class="sortable" data-sort-col="vulnerability_count" aria-sort="none">
+                <button class="th-sort-btn" type="button">
+                  <span>Vuln Count</span>
+                  <span class="sort-icons" aria-hidden="true"><span class="sort-up">▲</span><span class="sort-down">▼</span></span>
+                </button>
+              </th>
+              <th class="sortable" data-sort-col="vulnerable_versions" aria-sort="none">
+                <button class="th-sort-btn" type="button">
+                  <span>Vulnerable Versions</span>
+                  <span class="sort-icons" aria-hidden="true"><span class="sort-up">▲</span><span class="sort-down">▼</span></span>
+                </button>
+              </th>
+              <th class="sortable sorted-desc" data-sort-col="last_access_timestamp" aria-sort="descending">
+                <button class="th-sort-btn" type="button">
+                  <span>Latest Access Date</span>
+                  <span class="sort-icons" aria-hidden="true"><span class="sort-up">▲</span><span class="sort-down">▼</span></span>
+                </button>
+              </th>
+              <th class="sortable" data-sort-col="latest_request" aria-sort="none">
+                <button class="th-sort-btn" type="button">
+                  <span>Latest Request</span>
+                  <span class="sort-icons" aria-hidden="true"><span class="sort-up">▲</span><span class="sort-down">▼</span></span>
+                </button>
+              </th>
               <th>Quick Links</th>
             </tr>
           </thead>
@@ -933,6 +1160,8 @@
       timerId: null,
       startedAt: 0,
       openDrawerKey: null,
+      sortColumn: "last_access_timestamp",
+      sortDir: "desc",
     };
 
     const el = {
@@ -945,10 +1174,13 @@
       kpiAppEngine: document.getElementById("kpiAppEngine"),
       kpiActive: document.getElementById("kpiActive"),
       kpiIdle: document.getElementById("kpiIdle"),
+      kpiVulnerable: document.getElementById("kpiVulnerable"),
+      kpiTotalVulnsHint: document.getElementById("kpiTotalVulnsHint"),
       searchInput: document.getElementById("searchInput"),
       projectInput: document.getElementById("projectInput"),
       platformSelect: document.getElementById("platformSelect"),
       statusSelect: document.getElementById("statusSelect"),
+      vulnSelect: document.getElementById("vulnSelect"),
       lookbackSelect: document.getElementById("lookbackSelect"),
       logScopeSelect: document.getElementById("logScopeSelect"),
       sortSelect: document.getElementById("sortSelect"),
@@ -1055,7 +1287,11 @@
       if (proj) params.set("project_id", proj);
       params.set("lookback_days", el.lookbackSelect.value);
       params.set("log_scope", el.logScopeSelect.value);
-      params.set("sort_by", el.sortSelect.value);
+      const apiSort =
+        el.sortSelect.value === "last_access_asc" || el.sortSelect.value === "name"
+          ? el.sortSelect.value
+          : "last_access_desc";
+      params.set("sort_by", apiSort);
       if (forCsv) params.set("format", "csv");
       return params;
     }
@@ -1095,6 +1331,8 @@
       let active = 0;
       let idle = 0;
       let checked = 0;
+      let vulnerableSvcs = 0;
+      let totalVulns = 0;
 
       for (const s of all) {
         if (s.platform === "cloud_run") cr++;
@@ -1104,6 +1342,10 @@
           if (s.last_access_date) active++;
           else idle++;
         }
+        if (s.has_vulnerabilities === true) {
+          vulnerableSvcs++;
+          totalVulns += Number(s.vulnerability_count || 0);
+        }
       }
 
       el.kpiTotal.textContent = total;
@@ -1111,6 +1353,9 @@
       el.kpiAppEngine.textContent = ae;
       el.kpiActive.textContent = active;
       el.kpiIdle.textContent = idle;
+      el.kpiVulnerable.textContent = vulnerableSvcs;
+      el.kpiTotalVulnsHint.textContent =
+        totalVulns === 1 ? "1 total finding" : `${totalVulns} total findings`;
 
       if (total > 0) {
         el.streamCounts.textContent = `${checked} / ${total} checked`;
@@ -1123,49 +1368,155 @@
       }
     }
 
+    function formatHasVulnsLabel(svc) {
+      if (svc.has_vulnerabilities === true) return "Yes";
+      if (svc.has_vulnerabilities === false) return "No";
+      if (svc.vulnerability_scan_status === "unavailable") return "Unavailable";
+      if (svc.vulnerability_scan_status === "unscanned") return "Unscanned";
+      return "";
+    }
+
+    function sevPillClass(sev) {
+      const s = String(sev || "").toUpperCase();
+      if (s === "CRITICAL") return "sev-critical";
+      if (s === "HIGH") return "sev-high";
+      if (s === "MEDIUM") return "sev-medium";
+      if (s === "LOW" || s === "MINIMAL") return "sev-low";
+      return "sev-unknown";
+    }
+
+    function updateSortHeaderIcons() {
+      document.querySelectorAll("thead th.sortable").forEach((th) => {
+        const col = th.dataset.sortCol;
+        const isActive = col === state.sortColumn;
+        th.classList.toggle("sorted-asc", isActive && state.sortDir === "asc");
+        th.classList.toggle("sorted-desc", isActive && state.sortDir === "desc");
+        th.setAttribute(
+          "aria-sort",
+          isActive ? (state.sortDir === "asc" ? "ascending" : "descending") : "none"
+        );
+      });
+    }
+
+    function syncSortDropdownFromState() {
+      if (state.sortColumn === "last_access_timestamp" && state.sortDir === "desc") {
+        el.sortSelect.value = "last_access_desc";
+      } else if (state.sortColumn === "last_access_timestamp" && state.sortDir === "asc") {
+        el.sortSelect.value = "last_access_asc";
+      } else if (state.sortColumn === "vulnerability_count" && state.sortDir === "desc") {
+        el.sortSelect.value = "vuln_desc";
+      } else if (state.sortColumn === "service_name" && state.sortDir === "asc") {
+        el.sortSelect.value = "name";
+      } else {
+        el.sortSelect.value = "custom";
+      }
+    }
+
+    function setColumnSort(col, dir) {
+      state.sortColumn = col;
+      state.sortDir = dir;
+      updateSortHeaderIcons();
+      syncSortDropdownFromState();
+      updateCsvLink();
+      renderTable();
+    }
+
+    function compareNullableStrings(a, b, dir) {
+      const sa = (a || "").trim().toLowerCase();
+      const sb = (b || "").trim().toLowerCase();
+      if (!sa && !sb) return 0;
+      if (!sa) return 1; // Always push empty/missing values to the bottom
+      if (!sb) return -1;
+      const cmp = sa.localeCompare(sb);
+      return dir === "asc" ? cmp : -cmp;
+    }
+
+    function compareNullableNumbers(a, b, dir) {
+      const aMissing = a === null || a === undefined;
+      const bMissing = b === null || b === undefined;
+      if (aMissing && bMissing) return 0;
+      if (aMissing) return 1; // Push unscanned/missing numbers to the bottom
+      if (bMissing) return -1;
+      const diff = Number(a) - Number(b);
+      return dir === "asc" ? diff : -diff;
+    }
+
     function sortServicesClient(list) {
-      const sortBy = el.sortSelect.value;
+      const col = state.sortColumn;
+      const dir = state.sortDir;
       const copy = [...list];
 
-      if (sortBy === "name") {
-        return copy.sort((a, b) =>
-          a.platform.localeCompare(b.platform) ||
-          a.service_name.toLowerCase().localeCompare(b.service_name.toLowerCase()) ||
-          (a.location || "").localeCompare(b.location || "")
-        );
-      }
+      const nameTieBreak = (a, b) =>
+        a.service_name.toLowerCase().localeCompare(b.service_name.toLowerCase()) ||
+        (a.location || "").toLowerCase().localeCompare((b.location || "").toLowerCase());
 
-      if (sortBy === "last_access_asc") {
-        // Confirmed idle first, then oldest access first, then pending last
-        const rank = (s) => {
-          if (s.status !== "checked") return 2;
-          return s.last_access_timestamp ? 1 : 0;
-        };
-        return copy.sort((a, b) => {
+      return copy.sort((a, b) => {
+        let cmp = 0;
+
+        if (col === "service_name") {
+          cmp = compareNullableStrings(a.service_name, b.service_name, dir);
+        } else if (col === "platform") {
+          cmp = compareNullableStrings(a.platform, b.platform, dir);
+        } else if (col === "location") {
+          cmp = compareNullableStrings(a.location, b.location, dir);
+        } else if (col === "deployed_by") {
+          cmp = compareNullableStrings(a.deployed_by, b.deployed_by, dir);
+        } else if (col === "has_vulnerabilities") {
+          // Vulnerable (2) > Clean (1) > Unavailable/Unscanned (0)
+          const rank = (s) => (s.has_vulnerabilities === true ? 2 : s.has_vulnerabilities === false ? 1 : 0);
           const ra = rank(a);
           const rb = rank(b);
-          if (ra !== rb) return ra - rb;
-          if (a.last_access_timestamp && b.last_access_timestamp) {
-            return new Date(a.last_access_timestamp) - new Date(b.last_access_timestamp);
+          if (ra === 0 && rb === 0) cmp = 0;
+          else if (ra === 0) cmp = 1;
+          else if (rb === 0) cmp = -1;
+          else cmp = dir === "desc" ? rb - ra : ra - rb;
+          if (cmp === 0) {
+            cmp = compareNullableNumbers(a.vulnerability_count, b.vulnerability_count, dir);
           }
-          return a.service_name.toLowerCase().localeCompare(b.service_name.toLowerCase());
-        });
-      }
-
-      // Default: last_access_desc — newest access first, then pending (still checking), then confirmed idle
-      const rankDesc = (s) => {
-        if (s.last_access_timestamp) return 0;
-        if (s.status !== "checked") return 1;
-        return 2;
-      };
-      return copy.sort((a, b) => {
-        const ra = rankDesc(a);
-        const rb = rankDesc(b);
-        if (ra !== rb) return ra - rb;
-        if (a.last_access_timestamp && b.last_access_timestamp) {
-          return new Date(b.last_access_timestamp) - new Date(a.last_access_timestamp);
+        } else if (col === "vulnerability_count") {
+          cmp = compareNullableNumbers(a.vulnerability_count, b.vulnerability_count, dir);
+        } else if (col === "vulnerable_versions") {
+          const va = (a.vulnerable_versions || []).join("; ");
+          const vb = (b.vulnerable_versions || []).join("; ");
+          cmp = compareNullableStrings(va, vb, dir);
+        } else if (col === "latest_request") {
+          const statusA = a.latest_log ? a.latest_log.http_status : null;
+          const statusB = b.latest_log ? b.latest_log.http_status : null;
+          cmp = compareNullableNumbers(statusA, statusB, dir);
+          if (cmp === 0) {
+            const urlA = a.latest_log ? `${a.latest_log.http_method || ""} ${a.latest_log.request_url || ""}` : "";
+            const urlB = b.latest_log ? `${b.latest_log.http_method || ""} ${b.latest_log.request_url || ""}` : "";
+            cmp = compareNullableStrings(urlA, urlB, dir);
+          }
+        } else {
+          // Default: last_access_timestamp
+          if (dir === "asc") {
+            const rankAsc = (s) => {
+              if (s.status !== "checked") return 2;
+              return s.last_access_timestamp ? 1 : 0;
+            };
+            const ra = rankAsc(a);
+            const rb = rankAsc(b);
+            if (ra !== rb) cmp = ra - rb;
+            else if (a.last_access_timestamp && b.last_access_timestamp) {
+              cmp = new Date(a.last_access_timestamp) - new Date(b.last_access_timestamp);
+            }
+          } else {
+            const rankDesc = (s) => {
+              if (s.last_access_timestamp) return 0;
+              if (s.status !== "checked") return 1;
+              return 2;
+            };
+            const ra = rankDesc(a);
+            const rb = rankDesc(b);
+            if (ra !== rb) cmp = ra - rb;
+            else if (a.last_access_timestamp && b.last_access_timestamp) {
+              cmp = new Date(b.last_access_timestamp) - new Date(a.last_access_timestamp);
+            }
+          }
         }
-        return a.service_name.toLowerCase().localeCompare(b.service_name.toLowerCase());
+
+        return cmp !== 0 ? cmp : nameTieBreak(a, b);
       });
     }
 
@@ -1173,6 +1524,7 @@
       const search = el.searchInput.value.trim().toLowerCase();
       const platformFilter = el.platformSelect.value;
       const statusFilter = el.statusSelect.value;
+      const vulnFilter = el.vulnSelect.value;
 
       const matched = [];
       for (const svc of state.servicesMap.values()) {
@@ -1180,8 +1532,13 @@
         if (statusFilter === "active" && !svc.last_access_date) continue;
         if (statusFilter === "idle" && (svc.status !== "checked" || svc.last_access_date)) continue;
         if (statusFilter === "pending" && svc.status === "checked") continue;
+        if (vulnFilter === "vulnerable" && svc.has_vulnerabilities !== true) continue;
+        if (vulnFilter === "clean" && svc.has_vulnerabilities !== false) continue;
+        if (vulnFilter === "unknown" && svc.has_vulnerabilities !== null && svc.has_vulnerabilities !== undefined) continue;
         if (search) {
-          const hay = `${svc.service_name} ${svc.deployed_by || ""} ${svc.location || ""} ${svc.url || ""} ${svc.platform}`.toLowerCase();
+          const versionsStr = (svc.vulnerable_versions || []).join(" ");
+          const cvesStr = (svc.vulnerabilities || []).map((v) => `${v.id} ${v.package || ""}`).join(" ");
+          const hay = `${svc.service_name} ${svc.deployed_by || ""} ${svc.location || ""} ${svc.url || ""} ${svc.platform} ${versionsStr} ${cvesStr}`.toLowerCase();
           if (!hay.includes(search)) continue;
         }
         matched.push(svc);
@@ -1262,6 +1619,50 @@
             reqHtml = `<div class="req-cell">${method}${code}<span class="req-path" title="${escapeHtml(svc.latest_log.request_url || "")}">${escapeHtml(pathText)}</span></div>`;
           }
 
+          let hasVulnHtml;
+          if (svc.has_vulnerabilities === true) {
+            hasVulnHtml = `<span class="badge badge-err">Yes</span>`;
+          } else if (svc.has_vulnerabilities === false) {
+            hasVulnHtml = `<span class="badge badge-ok">No</span>`;
+          } else {
+            const label =
+              svc.vulnerability_scan_status === "unavailable"
+                ? "Unavailable"
+                : svc.vulnerability_scan_status === "unscanned"
+                  ? "Unscanned"
+                  : "N/A";
+            hasVulnHtml = `<span class="badge badge-idle" title="Container Analysis scan ${escapeHtml(svc.vulnerability_scan_status || "not available")}">${escapeHtml(label)}</span>`;
+          }
+
+          let vulnCountHtml;
+          if (svc.vulnerability_count != null) {
+            const sevCounts = svc.vulnerability_severity_counts || {};
+            const sevOrder = [
+              ["CRITICAL", "C", "sev-critical"],
+              ["HIGH", "H", "sev-high"],
+              ["MEDIUM", "M", "sev-medium"],
+              ["LOW", "L", "sev-low"],
+            ];
+            const pills = sevOrder
+              .filter(([k]) => sevCounts[k] > 0)
+              .map(([k, abbr, cls]) => `<span class="sev-pill ${cls}" title="${sevCounts[k]} ${k}">${sevCounts[k]}${abbr}</span>`)
+              .join("");
+            const numClass = svc.vulnerability_count > 0 ? "danger" : "clean";
+            vulnCountHtml = `<div class="vuln-count-cell">
+              <span class="vuln-count-num ${numClass}">${escapeHtml(svc.vulnerability_count)}</span>
+              ${pills ? `<div class="sev-pills">${pills}</div>` : ""}
+            </div>`;
+          } else {
+            vulnCountHtml = `<span class="vuln-count-num muted">—</span>`;
+          }
+
+          const vulnVersions = Array.isArray(svc.vulnerable_versions) ? svc.vulnerable_versions : [];
+          const vulnVersionsHtml = vulnVersions.length
+            ? `<div class="ver-chips">${vulnVersions
+                .map((v) => `<span class="ver-chip" title="${escapeHtml(v)}">${escapeHtml(v)}</span>`)
+                .join("")}</div>`
+            : `<span style="color: var(--text-muted); font-size: 12px;">—</span>`;
+
           return `
             <tr data-key="${escapeHtml(key)}" class="${flashClass}">
               <td>
@@ -1274,7 +1675,10 @@
               </td>
               <td>${platformBadge}</td>
               <td><span class="mono">${escapeHtml(svc.location || "—")}</span></td>
-              <td><span class="mono" style="display: inline-block; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="${escapeHtml(svc.deployed_by || "")}">${escapeHtml(svc.deployed_by || "—")}</span></td>
+              <td><span class="mono" style="display: inline-block; max-width: 210px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="${escapeHtml(svc.deployed_by || "")}">${escapeHtml(svc.deployed_by || "—")}</span></td>
+              <td>${hasVulnHtml}</td>
+              <td>${vulnCountHtml}</td>
+              <td>${vulnVersionsHtml}</td>
               <td>${dateHtml}</td>
               <td>${reqHtml}</td>
               <td>
@@ -1320,11 +1724,71 @@
             : `<span class="badge badge-idle">No Recent Access</span>`);
 
       const latest = svc.latest_log;
+      const vulnFindings = Array.isArray(svc.vulnerabilities) ? svc.vulnerabilities : [];
+      const vulnVersions = Array.isArray(svc.vulnerable_versions) ? svc.vulnerable_versions : [];
+      const sevCounts = svc.vulnerability_severity_counts || {};
+      const sevSummary = Object.entries(sevCounts)
+        .filter(([, count]) => count > 0)
+        .map(([sev, count]) => `<span class="sev-pill ${sevPillClass(sev)}">${escapeHtml(sev)}: ${escapeHtml(count)}</span>`)
+        .join(" ");
+
       el.drawerBody.innerHTML = `
         <div class="drawer-links">
           ${liveHref ? `<a class="btn btn-primary" href="${escapeHtml(liveHref)}" target="_blank" rel="noopener noreferrer">Open Service URL ↗</a>` : ""}
           <a class="btn" href="${escapeHtml(consoleUrl)}" target="_blank" rel="noopener noreferrer">GCP Console ↗</a>
           <a class="btn" href="${escapeHtml(logsUrl)}" target="_blank" rel="noopener noreferrer">Cloud Logging ↗</a>
+        </div>
+
+        <div class="detail-section">
+          <div class="detail-section-title">Security &amp; Vulnerabilities</div>
+          <ul class="detail-list">
+            <li class="detail-row">
+              <span class="detail-key">Has Vulnerabilities</span>
+              <span class="detail-val">${escapeHtml(formatHasVulnsLabel(svc) || "N/A")}</span>
+            </li>
+            <li class="detail-row">
+              <span class="detail-key">Vulnerability Count</span>
+              <span class="detail-val">${svc.vulnerability_count != null ? escapeHtml(svc.vulnerability_count) : "—"}</span>
+            </li>
+            <li class="detail-row">
+              <span class="detail-key">Vulnerable Versions</span>
+              <span class="detail-val mono">${escapeHtml(vulnVersions.length ? vulnVersions.join("; ") : "—")}</span>
+            </li>
+            <li class="detail-row">
+              <span class="detail-key">Scan Status</span>
+              <span class="detail-val">${escapeHtml(svc.vulnerability_scan_status || "—")}</span>
+            </li>
+            ${
+              sevSummary
+                ? `<li class="detail-row">
+                     <span class="detail-key">Severity Breakdown</span>
+                     <span class="detail-val"><span class="sev-pills" style="justify-content: flex-end;">${sevSummary}</span></span>
+                   </li>`
+                : ""
+            }
+          </ul>
+          ${
+            vulnFindings.length
+              ? `<div class="vuln-findings-list">
+                   ${vulnFindings
+                     .map(
+                       (f) => `<div class="vuln-finding-row">
+                         <div class="vuln-finding-top">
+                           <span class="mono" style="font-weight: 700;">${escapeHtml(f.id)}</span>
+                           <span class="sev-pill ${sevPillClass(f.severity)}">${escapeHtml(f.severity)}${f.cvss_score != null ? ` · ${escapeHtml(f.cvss_score.toFixed(1))}` : ""}</span>
+                         </div>
+                         <div class="vuln-finding-meta">
+                           Version: <span class="mono">${escapeHtml(f.service_version)}</span>
+                           ${f.package ? ` · Package: <span class="mono">${escapeHtml(f.package)}</span>` : ""}
+                           ${f.affected_version ? ` (${escapeHtml(f.affected_version)})` : ""}
+                           ${f.fixed_version ? ` → Fix: <span class="mono">${escapeHtml(f.fixed_version)}</span>` : ""}
+                         </div>
+                       </div>`
+                     )
+                     .join("")}
+                 </div>`
+              : ""
+          }
         </div>
 
         <div class="detail-section">
@@ -1411,11 +1875,13 @@
     function syncActiveKpi() {
       const p = el.platformSelect.value;
       const s = el.statusSelect.value;
+      const v = el.vulnSelect.value;
       let activeKey = "all";
-      if (p === "cloud_run" && s === "all") activeKey = "cloud_run";
-      else if (p === "app_engine" && s === "all") activeKey = "app_engine";
-      else if (p === "all" && s === "active") activeKey = "active";
-      else if (p === "all" && s === "idle") activeKey = "idle";
+      if (v === "vulnerable" && p === "all" && s === "all") activeKey = "vulnerable";
+      else if (p === "cloud_run" && s === "all" && v === "all") activeKey = "cloud_run";
+      else if (p === "app_engine" && s === "all" && v === "all") activeKey = "app_engine";
+      else if (p === "all" && s === "active" && v === "all") activeKey = "active";
+      else if (p === "all" && s === "idle" && v === "all") activeKey = "idle";
 
       document.querySelectorAll(".kpi-card").forEach((card) => {
         card.classList.toggle("active", card.dataset.kpi === activeKey);
@@ -1454,6 +1920,11 @@
         url: svc.url || null,
         last_deployed_at: svc.last_deployed_at || null,
         deployed_by: svc.deployed_by || null,
+        has_vulnerabilities: svc.has_vulnerabilities ?? null,
+        vulnerability_count: svc.vulnerability_count ?? null,
+        vulnerable_versions: Array.isArray(svc.vulnerable_versions) ? svc.vulnerable_versions : [],
+        vulnerability_severity_counts: svc.vulnerability_severity_counts || {},
+        vulnerability_scan_status: svc.vulnerability_scan_status || null,
       };
     }
 
@@ -1607,7 +2078,19 @@
               const updatedKeys = [];
               for (const svc of stepData.resolved || []) {
                 const key = serviceKey(svc);
-                state.servicesMap.set(key, svc);
+                const existing = state.servicesMap.get(key);
+                // Preserve detailed CVE list collected during discovery while applying log updates.
+                const merged = existing
+                  ? {
+                      ...existing,
+                      ...svc,
+                      vulnerabilities:
+                        Array.isArray(svc.vulnerabilities) && svc.vulnerabilities.length > 0
+                          ? svc.vulnerabilities
+                          : existing.vulnerabilities || [],
+                    }
+                  : svc;
+                state.servicesMap.set(key, merged);
                 state.recentlyUpdatedKeys.add(key);
                 updatedKeys.push(key);
               }
@@ -1675,6 +2158,10 @@
         "url",
         "deployed_by",
         "last_deployed_at",
+        "has_vulnerabilities",
+        "vulnerability_count",
+        "vulnerable_versions",
+        "vulnerability_scan_status",
         "latest_http_method",
         "latest_http_status",
         "latest_request_url",
@@ -1684,6 +2171,9 @@
       const lines = [headers.join(",")];
       for (const item of sorted) {
         const latest = item.latest_log || null;
+        const vulnVersions = Array.isArray(item.vulnerable_versions)
+          ? item.vulnerable_versions.join("; ")
+          : "";
         lines.push(
           [
             state.projectId || "",
@@ -1696,6 +2186,10 @@
             item.url || "",
             item.deployed_by || "",
             item.last_deployed_at || "",
+            formatHasVulnsLabel(item),
+            item.vulnerability_count == null ? "" : item.vulnerability_count,
+            vulnVersions,
+            item.vulnerability_scan_status || "",
             latest && latest.http_method ? latest.http_method : "",
             latest && latest.http_status != null ? latest.http_status : "",
             latest && latest.request_url ? latest.request_url : "",
@@ -1748,15 +2242,41 @@
 
     // Pure client-side sorting/filtering works instantaneously even mid-stream!
     el.sortSelect.addEventListener("change", () => {
-      updateCsvLink();
-      renderTable();
+      const val = el.sortSelect.value;
+      if (val === "last_access_desc") setColumnSort("last_access_timestamp", "desc");
+      else if (val === "last_access_asc") setColumnSort("last_access_timestamp", "asc");
+      else if (val === "vuln_desc") setColumnSort("vulnerability_count", "desc");
+      else if (val === "name") setColumnSort("service_name", "asc");
     });
+
+    const defaultDescColumns = new Set([
+      "has_vulnerabilities",
+      "vulnerability_count",
+      "last_access_timestamp",
+      "latest_request",
+    ]);
+
+    document.querySelectorAll("thead th.sortable .th-sort-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const col = btn.closest("th").dataset.sortCol;
+        if (state.sortColumn === col) {
+          setColumnSort(col, state.sortDir === "asc" ? "desc" : "asc");
+        } else {
+          setColumnSort(col, defaultDescColumns.has(col) ? "desc" : "asc");
+        }
+      });
+    });
+
     el.searchInput.addEventListener("input", renderTable);
     el.platformSelect.addEventListener("change", () => {
       syncActiveKpi();
       renderTable();
     });
     el.statusSelect.addEventListener("change", () => {
+      syncActiveKpi();
+      renderTable();
+    });
+    el.vulnSelect.addEventListener("change", () => {
       syncActiveKpi();
       renderTable();
     });
@@ -1767,17 +2287,26 @@
         if (key === "all") {
           el.platformSelect.value = "all";
           el.statusSelect.value = "all";
+          el.vulnSelect.value = "all";
         } else if (key === "cloud_run" || key === "app_engine") {
           el.platformSelect.value = key;
           el.statusSelect.value = "all";
+          el.vulnSelect.value = "all";
         } else if (key === "active" || key === "idle") {
           el.platformSelect.value = "all";
           el.statusSelect.value = key;
+          el.vulnSelect.value = "all";
+        } else if (key === "vulnerable") {
+          el.platformSelect.value = "all";
+          el.statusSelect.value = "all";
+          el.vulnSelect.value = "vulnerable";
         }
         syncActiveKpi();
         renderTable();
       });
     });
+
+    updateSortHeaderIcons();
 
     el.drawerCloseBtn.addEventListener("click", closeDrawer);
     el.drawerBackdrop.addEventListener("click", (e) => {

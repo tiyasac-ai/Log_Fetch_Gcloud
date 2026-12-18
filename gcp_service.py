@@ -16,8 +16,8 @@ import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from dataclasses import dataclass, field, replace
+from datetime import date, datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
@@ -32,6 +32,58 @@ _REGION_RE = re.compile(r"^[a-z]+-[a-z]+[0-9]+$")
 _CLOUD_RUN_SERVICE_PATH_RE = re.compile(
     r"^projects/[^/]+/locations/(?P<location>[^/]+)/services/(?P<service>[^/]+)$"
 )
+
+# Official GCP App Engine Standard End-of-Support (EOS) dates.
+# Runtimes past EOS no longer receive automated Google security patches.
+APP_ENGINE_RUNTIME_EOS_DATES: dict[str, date] = {
+    "python27": date(2024, 1, 30),
+    "python37": date(2024, 1, 30),
+    "python38": date(2024, 10, 14),
+    "python39": date(2025, 10, 5),
+    "python310": date(2026, 10, 4),
+    "nodejs8": date(2024, 1, 30),
+    "nodejs10": date(2024, 1, 30),
+    "nodejs12": date(2024, 1, 30),
+    "nodejs14": date(2024, 1, 30),
+    "nodejs16": date(2024, 1, 30),
+    "nodejs18": date(2025, 4, 30),
+    "nodejs20": date(2026, 4, 30),
+    "java8": date(2024, 1, 30),
+    "java8g": date(2024, 1, 30),
+    "java11": date(2026, 10, 31),
+    "go111": date(2024, 1, 30),
+    "go112": date(2024, 1, 30),
+    "go113": date(2024, 1, 30),
+    "go114": date(2024, 1, 30),
+    "go115": date(2024, 1, 30),
+    "go116": date(2024, 1, 30),
+    "go118": date(2024, 1, 30),
+    "go119": date(2024, 1, 30),
+    "go120": date(2025, 1, 31),
+    "go121": date(2025, 8, 31),
+    "go122": date(2026, 7, 28),
+    "php55": date(2024, 1, 30),
+    "php72": date(2024, 1, 30),
+    "php73": date(2024, 1, 30),
+    "php74": date(2024, 1, 30),
+    "php81": date(2025, 12, 31),
+    "ruby25": date(2024, 1, 30),
+    "ruby26": date(2024, 1, 30),
+    "ruby27": date(2024, 1, 30),
+    "ruby30": date(2024, 3, 31),
+    "ruby31": date(2025, 3, 31),
+    "ruby32": date(2026, 3, 31),
+}
+
+_SEVERITY_RANK: dict[str, int] = {
+    "CRITICAL": 0,
+    "HIGH": 1,
+    "MEDIUM": 2,
+    "LOW": 3,
+    "MINIMAL": 4,
+    "UNKNOWN": 5,
+}
+_MAX_STORED_VULN_FINDINGS = 50
 
 # Fallback list of GCP Cloud Run regions used if both the wildcard (`locations/-`)
 # query and the dynamic locations endpoint are unavailable.
@@ -104,6 +156,27 @@ class AuthenticationError(RuntimeError):
 
 
 @dataclass(frozen=True)
+class VulnerabilityFinding:
+    id: str
+    severity: str
+    service_version: str
+    package: str | None = None
+    affected_version: str | None = None
+    fixed_version: str | None = None
+    cvss_score: float | None = None
+    source: str = "artifact_analysis"
+
+
+@dataclass(frozen=True)
+class VersionScanTarget:
+    """Internal representation of a deployed revision/version for vulnerability scanning."""
+
+    service_version: str
+    image_uri: str | None = None
+    runtime: str | None = None
+
+
+@dataclass(frozen=True)
 class DiscoveredService:
     platform: Platform
     service_name: str
@@ -112,6 +185,13 @@ class DiscoveredService:
     resource_name: str | None = None
     last_deployed_at: datetime | None = None
     deployed_by: str | None = None
+    has_vulnerabilities: bool | None = None
+    vulnerability_count: int | None = None
+    vulnerable_versions: tuple[str, ...] = ()
+    vulnerability_severity_counts: dict[str, int] = field(default_factory=dict)
+    vulnerability_scan_status: str | None = None
+    vulnerabilities: tuple[VulnerabilityFinding, ...] = ()
+    version_targets: tuple[VersionScanTarget, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -136,6 +216,12 @@ class ServiceAccessRecord:
     days_since_last_access: int | None
     last_deployed_at: datetime | None = None
     deployed_by: str | None = None
+    has_vulnerabilities: bool | None = None
+    vulnerability_count: int | None = None
+    vulnerable_versions: tuple[str, ...] = ()
+    vulnerability_severity_counts: dict[str, int] = field(default_factory=dict)
+    vulnerability_scan_status: str | None = None
+    vulnerabilities: tuple[VulnerabilityFinding, ...] = ()
     latest_log: LatestLogSummary | None = None
     log_fetch_error: str | None = None
 
@@ -147,6 +233,8 @@ class AccessReportSummary:
     app_engine_services: int
     services_with_recent_access: int
     services_without_recent_access: int
+    services_with_vulnerabilities: int = 0
+    total_vulnerabilities: int = 0
 
 
 @dataclass(frozen=True)
@@ -684,6 +772,18 @@ def sort_service_records(
     )
 
 
+def _format_has_vulnerabilities_csv(value: bool | None, scan_status: str | None) -> str:
+    if value is True:
+        return "Yes"
+    if value is False:
+        return "No"
+    if scan_status == "unavailable":
+        return "Unavailable"
+    if scan_status == "unscanned":
+        return "Unscanned"
+    return ""
+
+
 def render_report_csv(report: ServiceAccessReport) -> str:
     """Serialize a ServiceAccessReport into CSV format."""
     buffer = io.StringIO()
@@ -700,6 +800,10 @@ def render_report_csv(report: ServiceAccessReport) -> str:
             "url",
             "deployed_by",
             "last_deployed_at",
+            "has_vulnerabilities",
+            "vulnerability_count",
+            "vulnerable_versions",
+            "vulnerability_scan_status",
             "latest_http_method",
             "latest_http_status",
             "latest_request_url",
@@ -721,6 +825,12 @@ def render_report_csv(report: ServiceAccessReport) -> str:
                 item.url or "",
                 item.deployed_by or "",
                 item.last_deployed_at.isoformat() if item.last_deployed_at else "",
+                _format_has_vulnerabilities_csv(
+                    item.has_vulnerabilities, item.vulnerability_scan_status
+                ),
+                "" if item.vulnerability_count is None else item.vulnerability_count,
+                "; ".join(item.vulnerable_versions),
+                item.vulnerability_scan_status or "",
                 latest.http_method if latest and latest.http_method else "",
                 "" if not latest or latest.http_status is None else latest.http_status,
                 latest.request_url if latest and latest.request_url else "",
@@ -731,6 +841,159 @@ def render_report_csv(report: ServiceAccessReport) -> str:
     return buffer.getvalue()
 
 
+def normalize_container_image_uri(image_uri: str, default_project_id: str) -> tuple[str, str] | None:
+    """Normalize a GCP container image URI to (resourceUrl, registry_project_id).
+
+    Returns ``None`` if the image does not appear to be hosted in Artifact Registry
+    (``*.pkg.dev``) or Container Registry (``*gcr.io``).
+    """
+    raw = (image_uri or "").strip()
+    if not raw:
+        return None
+    stripped = re.sub(r"^https?://", "", raw)
+    parts = [p for p in stripped.split("/") if p]
+    if len(parts) < 3:
+        return None
+    host = parts[0].lower()
+    if not (host.endswith(".pkg.dev") or host == "gcr.io" or host.endswith(".gcr.io")):
+        return None
+    registry_project = parts[1] if _PROJECT_ID_RE.match(parts[1]) else default_project_id
+    return f"https://{stripped}", registry_project
+
+
+def _format_grafeas_version(ver_obj: Any) -> str | None:
+    if not isinstance(ver_obj, dict):
+        return None
+    full_name = ver_obj.get("fullName") or ver_obj.get("full_name")
+    if full_name:
+        return str(full_name)
+    name = ver_obj.get("name")
+    if not name:
+        return None
+    epoch = ver_obj.get("epoch")
+    revision = ver_obj.get("revision")
+    text = f"{epoch}:{name}" if epoch else str(name)
+    if revision:
+        text = f"{text}-{revision}"
+    return text
+
+
+def parse_container_analysis_occurrences(
+    occurrences: Sequence[dict[str, Any]],
+    service_version: str,
+) -> list[VulnerabilityFinding]:
+    """Parse Container Analysis / Grafeas v1 VULNERABILITY occurrences into VulnerabilityFinding objects."""
+    findings: list[VulnerabilityFinding] = []
+    seen: set[tuple[str, str, str | None, str | None]] = set()
+
+    for occ in occurrences:
+        if not isinstance(occ, dict):
+            continue
+        vuln = occ.get("vulnerability")
+        if not isinstance(vuln, dict):
+            continue
+
+        note_name = str(occ.get("noteName") or occ.get("name") or "")
+        cve_id = note_name.split("/")[-1] if note_name else "UNKNOWN"
+        base_severity = str(
+            vuln.get("effectiveSeverity") or vuln.get("severity") or "UNKNOWN"
+        ).upper()
+        if base_severity == "SEVERITY_UNSPECIFIED":
+            base_severity = "UNKNOWN"
+
+        cvss_raw = vuln.get("cvssScore")
+        if cvss_raw is None and isinstance(vuln.get("cvssv3"), dict):
+            cvss_raw = vuln["cvssv3"].get("baseScore")
+        try:
+            cvss_score = float(cvss_raw) if cvss_raw is not None else None
+        except (TypeError, ValueError):
+            cvss_score = None
+
+        issues = vuln.get("packageIssue") or vuln.get("package_issue") or []
+        if isinstance(issues, list) and issues:
+            for issue in issues:
+                if not isinstance(issue, dict):
+                    continue
+                affected_loc = issue.get("affectedLocation") or {}
+                fixed_loc = issue.get("fixedLocation") or {}
+
+                package = (
+                    issue.get("affectedPackage")
+                    or affected_loc.get("package")
+                    or None
+                )
+                affected_ver = _format_grafeas_version(
+                    issue.get("affectedVersion") or affected_loc.get("version")
+                )
+                fixed_ver = _format_grafeas_version(
+                    issue.get("fixedVersion") or fixed_loc.get("version")
+                )
+                sev = str(
+                    issue.get("effectiveSeverity")
+                    or issue.get("severityName")
+                    or base_severity
+                ).upper()
+                if sev not in _SEVERITY_RANK:
+                    sev = base_severity if base_severity in _SEVERITY_RANK else "UNKNOWN"
+
+                dedupe_key = (service_version, cve_id, str(package) if package else None, affected_ver)
+                if dedupe_key in seen:
+                    continue
+                seen.add(dedupe_key)
+                findings.append(
+                    VulnerabilityFinding(
+                        id=cve_id,
+                        severity=sev,
+                        service_version=service_version,
+                        package=str(package) if package else None,
+                        affected_version=affected_ver,
+                        fixed_version=fixed_ver,
+                        cvss_score=cvss_score,
+                        source="artifact_analysis",
+                    )
+                )
+        else:
+            dedupe_key = (service_version, cve_id, None, None)
+            if dedupe_key in seen:
+                continue
+            seen.add(dedupe_key)
+            findings.append(
+                VulnerabilityFinding(
+                    id=cve_id,
+                    severity=base_severity if base_severity in _SEVERITY_RANK else "UNKNOWN",
+                    service_version=service_version,
+                    cvss_score=cvss_score,
+                    source="artifact_analysis",
+                )
+            )
+
+    return findings
+
+
+def check_runtime_eos_vulnerability(
+    runtime: str | None,
+    service_version: str,
+    as_of_date: date,
+) -> VulnerabilityFinding | None:
+    """Return a HIGH VulnerabilityFinding if an App Engine runtime is past End of Support."""
+    if not runtime:
+        return None
+    normalized = runtime.strip().lower()
+    eos_date = APP_ENGINE_RUNTIME_EOS_DATES.get(normalized)
+    if eos_date is None or eos_date > as_of_date:
+        return None
+    return VulnerabilityFinding(
+        id=f"EOS_RUNTIME:{normalized}",
+        severity="HIGH",
+        service_version=service_version,
+        package=normalized,
+        affected_version=f"{normalized} (EOS {eos_date.isoformat()})",
+        fixed_version="Upgrade to a supported runtime",
+        cvss_score=None,
+        source="runtime_lifecycle",
+    )
+
+
 class GCPLogAccessAnalyzer:
     """Discovers Cloud Run & App Engine services and fetches their latest access logs."""
 
@@ -739,10 +1002,12 @@ class GCPLogAccessAnalyzer:
         *,
         config: AppConfig | None = None,
         run_client: Any | None = None,
+        run_revisions_client: Any | None = None,
         appengine_services_client: Any | None = None,
         appengine_apps_client: Any | None = None,
         appengine_versions_client: Any | None = None,
         logging_client: Any | None = None,
+        vulnerability_fetcher: Callable[[str, str], list[dict[str, Any]]] | None = None,
         credentials: Any | None = None,
         max_concurrency: int | None = None,
         logging_min_interval_seconds: float = 1.1,
@@ -753,11 +1018,15 @@ class GCPLogAccessAnalyzer:
     ) -> None:
         self._config = config if config is not None else load_config()
         self._run_client = run_client
+        self._run_revisions_client = run_revisions_client
+        self._uses_injected_run_client = run_client is not None
         self._appengine_services_client = appengine_services_client
         self._appengine_apps_client = appengine_apps_client
         self._appengine_versions_client = appengine_versions_client
         self._uses_injected_appengine_services_client = appengine_services_client is not None
         self._logging_client = logging_client
+        self._vulnerability_fetcher = vulnerability_fetcher
+        self._auth_session: Any | None = None
         self._credentials = credentials
         self._credentials_project_id: str | None = None
         self._credentials_loaded = credentials is not None
@@ -798,6 +1067,35 @@ class GCPLogAccessAnalyzer:
                     kwargs = {"credentials": credentials} if credentials is not None else {}
                     self._run_client = run_v2.ServicesClient(**kwargs)
         return self._run_client
+
+    def _get_run_revisions_client(self) -> Any | None:
+        if self._run_revisions_client is None:
+            if self._uses_injected_run_client:
+                return None
+            credentials, _ = self._get_credentials()
+            with self._client_lock:
+                if self._run_revisions_client is None:
+                    from google.cloud import run_v2
+
+                    kwargs = {"credentials": credentials} if credentials is not None else {}
+                    self._run_revisions_client = run_v2.RevisionsClient(**kwargs)
+        return self._run_revisions_client
+
+    def _get_authorized_session(self) -> Any:
+        if self._auth_session is None:
+            credentials, _ = self._get_credentials()
+            with self._client_lock:
+                if self._auth_session is None:
+                    import google.auth
+                    from google.auth.transport.requests import AuthorizedSession
+
+                    creds = credentials
+                    if creds is None:
+                        creds, _ = google.auth.default(
+                            scopes=["https://www.googleapis.com/auth/cloud-platform"]
+                        )
+                    self._auth_session = AuthorizedSession(creds)
+        return self._auth_session
 
     def _get_appengine_services_client(self) -> Any:
         if self._appengine_services_client is None:
@@ -914,6 +1212,7 @@ class GCPLogAccessAnalyzer:
                 or (annotations.get("serving.knative.dev/creator") if hasattr(annotations, "get") else None)
                 or None
             )
+            version_targets = self._extract_cloud_run_version_targets(svc, service_name)
             services.append(
                 DiscoveredService(
                     platform=Platform.CLOUD_RUN,
@@ -923,10 +1222,97 @@ class GCPLogAccessAnalyzer:
                     resource_name=full_name or None,
                     last_deployed_at=to_utc_datetime(getattr(svc, "update_time", None)),
                     deployed_by=str(deployed_by).strip() if deployed_by else None,
+                    version_targets=tuple(version_targets),
                 )
             )
         unreachable = list(getattr(pager, "unreachable", []) or [])
         return services, unreachable
+
+    def _extract_cloud_run_version_targets(
+        self,
+        svc: Any,
+        service_name: str,
+    ) -> list[VersionScanTarget]:
+        """Collect active Cloud Run revision(s) and their container image URI(s) for vulnerability scanning."""
+        # Gather active serving revision resource paths (traffic > 0), falling back to latest_ready_revision.
+        rev_full_names: list[str] = []
+        traffic_statuses = getattr(svc, "traffic_statuses", None) or []
+        for ts in traffic_statuses:
+            pct = getattr(ts, "percent", 0) or 0
+            rev_path = getattr(ts, "revision", None)
+            if pct > 0 and rev_path and str(rev_path) not in rev_full_names:
+                rev_full_names.append(str(rev_path))
+
+        latest_ready = getattr(svc, "latest_ready_revision", None)
+        latest_created = getattr(svc, "latest_created_revision", None)
+        if not rev_full_names and latest_ready:
+            rev_full_names.append(str(latest_ready))
+        if not rev_full_names and latest_created:
+            rev_full_names.append(str(latest_created))
+
+        # Collect template container image URIs directly from the Service object (0 extra RPCs).
+        template = getattr(svc, "template", None)
+        template_containers = getattr(template, "containers", None) or []
+        template_images = [
+            str(getattr(c, "image", "")).strip()
+            for c in template_containers
+            if getattr(c, "image", None)
+        ]
+
+        targets: list[VersionScanTarget] = []
+        revisions_client = None
+        needs_revision_lookup = (
+            bool(rev_full_names)
+            and (
+                len(rev_full_names) > 1
+                or not template_images
+                or any("@sha256:" not in img for img in template_images)
+            )
+        )
+        if needs_revision_lookup:
+            try:
+                revisions_client = self._get_run_revisions_client()
+            except AuthenticationError:
+                raise
+            except Exception as exc:
+                logger.debug("Could not initialize Cloud Run RevisionsClient: %s", exc)
+
+        if rev_full_names and revisions_client is not None and hasattr(revisions_client, "get_revision"):
+            for rev_path in rev_full_names[:5]:
+                rev_short = rev_path.split("/")[-1]
+                try:
+                    rev = _call_with_backoff(
+                        lambda rp=rev_path: revisions_client.get_revision(request={"name": rp}),
+                        operation=f"run.get_revision({rev_path})",
+                        sleep_fn=self._sleep_fn,
+                    )
+                    rev_containers = getattr(rev, "containers", None) or []
+                    rev_images = [
+                        str(getattr(c, "image", "")).strip()
+                        for c in rev_containers
+                        if getattr(c, "image", None)
+                    ]
+                    if rev_images:
+                        for img in rev_images:
+                            targets.append(VersionScanTarget(service_version=rev_short, image_uri=img))
+                    else:
+                        targets.append(VersionScanTarget(service_version=rev_short, image_uri=None))
+                except Exception as exc:
+                    logger.debug("Could not fetch Cloud Run revision '%s': %s", rev_path, exc)
+                    if template_images:
+                        for img in template_images:
+                            targets.append(VersionScanTarget(service_version=rev_short, image_uri=img))
+                    else:
+                        targets.append(VersionScanTarget(service_version=rev_short, image_uri=None))
+        else:
+            rev_short = rev_full_names[0].split("/")[-1] if rev_full_names else service_name
+            if template_images:
+                for img in template_images:
+                    targets.append(VersionScanTarget(service_version=rev_short, image_uri=img))
+            elif rev_full_names:
+                targets.append(VersionScanTarget(service_version=rev_short, image_uri=None))
+
+        return targets
 
     def discover_cloud_run_services(
         self,
@@ -960,6 +1346,10 @@ class GCPLogAccessAnalyzer:
                     client, f"projects/{project_id}/locations/-"
                 )
                 unique_wildcard = self._deduplicate_services(wildcard_services)
+                unique_wildcard, vuln_warnings = self._enrich_services_with_vulnerabilities(
+                    project_id, unique_wildcard
+                )
+                warnings.extend(vuln_warnings)
                 discovered.extend(unique_wildcard)
                 if unique_wildcard and on_services_found:
                     on_services_found(unique_wildcard, None)
@@ -1009,6 +1399,19 @@ class GCPLogAccessAnalyzer:
                             seen_keys.add(k)
                             discovered.append(svc)
                             fresh.append(svc)
+                    if fresh:
+                        fresh, vuln_warnings = self._enrich_services_with_vulnerabilities(
+                            project_id, fresh
+                        )
+                        for w in vuln_warnings:
+                            if w not in warnings:
+                                warnings.append(w)
+                        discovered = [
+                            s for s in discovered
+                            if (s.platform, s.location, s.service_name)
+                            not in {(f.platform, f.location, f.service_name) for f in fresh}
+                        ]
+                        discovered.extend(fresh)
                     if fresh and on_services_found:
                         on_services_found(fresh, region)
                 except Exception as exc:
@@ -1102,7 +1505,9 @@ class GCPLogAccessAnalyzer:
             )
             return [], warnings
 
-        deployer_map: dict[str, tuple[str | None, datetime | None]] = {}
+        version_meta_map: dict[
+            str, tuple[str | None, datetime | None, list[VersionScanTarget]]
+        ] = {}
         if raw_services:
             try:
                 versions_client = self._get_appengine_versions_client()
@@ -1117,7 +1522,7 @@ class GCPLogAccessAnalyzer:
                 with ThreadPoolExecutor(max_workers=workers) as executor:
                     future_to_sid = {
                         executor.submit(
-                            self._fetch_app_engine_version_deployer,
+                            self._fetch_app_engine_version_metadata,
                             versions_client,
                             project_id,
                             service_id,
@@ -1128,16 +1533,18 @@ class GCPLogAccessAnalyzer:
                     for future in as_completed(future_to_sid):
                         sid = future_to_sid[future]
                         try:
-                            deployer_map[sid] = future.result()
+                            version_meta_map[sid] = future.result()
                         except Exception as exc:
                             logger.debug(
-                                "Could not fetch App Engine version deployer for '%s': %s",
+                                "Could not fetch App Engine version metadata for '%s': %s",
                                 sid,
                                 exc,
                             )
 
         for service_id, url, resource_name, _ in raw_services:
-            deployed_by, last_deployed_at = deployer_map.get(service_id, (None, None))
+            deployed_by, last_deployed_at, version_targets = version_meta_map.get(
+                service_id, (None, None, [])
+            )
             discovered.append(
                 DiscoveredService(
                     platform=Platform.APP_ENGINE,
@@ -1147,20 +1554,36 @@ class GCPLogAccessAnalyzer:
                     resource_name=resource_name,
                     last_deployed_at=last_deployed_at,
                     deployed_by=deployed_by,
+                    version_targets=tuple(version_targets),
                 )
             )
 
-        return self._deduplicate_services(discovered), warnings
+        deduped = self._deduplicate_services(discovered)
+        enriched, vuln_warnings = self._enrich_services_with_vulnerabilities(project_id, deduped)
+        warnings.extend(vuln_warnings)
+        return enriched, warnings
 
-    def _fetch_app_engine_version_deployer(
+    @staticmethod
+    def _extract_app_engine_version_target(ver: Any, fallback_id: str) -> VersionScanTarget:
+        ver_id = str(getattr(ver, "id", None) or fallback_id)
+        raw_runtime = getattr(ver, "runtime", None)
+        runtime = str(raw_runtime).strip() if raw_runtime else None
+        deployment = getattr(ver, "deployment", None)
+        container = getattr(deployment, "container", None)
+        raw_image = getattr(container, "image", None)
+        image_uri = str(raw_image).strip() if raw_image else None
+        label = f"{ver_id} ({runtime})" if runtime else ver_id
+        return VersionScanTarget(service_version=label, image_uri=image_uri, runtime=runtime)
+
+    def _fetch_app_engine_version_metadata(
         self,
         versions_client: Any,
         project_id: str,
         service_id: str,
         allocations: dict[str, float],
-    ) -> tuple[str | None, datetime | None]:
-        """Extract (deployed_by, last_deployed_at) from the active or newest App Engine version."""
-        # Fast path: inspect traffic-serving version(s) from split.allocations via get_version.
+    ) -> tuple[str | None, datetime | None, list[VersionScanTarget]]:
+        """Extract (deployed_by, last_deployed_at, version_targets) from App Engine versions."""
+        # Fast path: inspect active traffic-serving version(s) via get_version (FULL view gives container image).
         active_versions = [
             ver_id
             for ver_id, weight in sorted(
@@ -1171,14 +1594,16 @@ class GCPLogAccessAnalyzer:
             if weight > 0
         ]
         best_version: Any | None = None
+        targets: list[VersionScanTarget] = []
+
         if active_versions and hasattr(versions_client, "get_version"):
             candidates: list[tuple[float, datetime, Any]] = []
-            for ver_id in active_versions[:3]:
+            for ver_id in active_versions[:5]:
                 ver_name = f"apps/{project_id}/services/{service_id}/versions/{ver_id}"
                 try:
                     ver = _call_with_backoff(
                         lambda vn=ver_name: versions_client.get_version(
-                            request={"name": vn, "view": 0}
+                            request={"name": vn, "view": 1}
                         ),
                         operation=f"appengine.get_version({ver_name})",
                         sleep_fn=self._sleep_fn,
@@ -1187,6 +1612,7 @@ class GCPLogAccessAnalyzer:
                         tzinfo=timezone.utc
                     )
                     candidates.append((allocations.get(ver_id, 0.0), created_at, ver))
+                    targets.append(self._extract_app_engine_version_target(ver, ver_id))
                 except Exception as exc:
                     logger.debug("Could not fetch App Engine version '%s': %s", ver_name, exc)
             if candidates:
@@ -1211,14 +1637,244 @@ class GCPLogAccessAnalyzer:
                 elif ver_time is not None and ver_time > best_time:
                     best_version = ver
                     best_time = ver_time
+            if best_version is not None:
+                targets.append(
+                    self._extract_app_engine_version_target(
+                        best_version, str(getattr(best_version, "id", "latest"))
+                    )
+                )
 
         if best_version is None:
-            return None, None
+            return None, None, targets
 
         raw_creator = getattr(best_version, "created_by", None)
         deployed_by = str(raw_creator).strip() if raw_creator else None
         last_deployed_at = to_utc_datetime(getattr(best_version, "create_time", None))
-        return deployed_by, last_deployed_at
+        return deployed_by, last_deployed_at, targets
+
+    def _query_container_analysis_occurrences(
+        self,
+        registry_project: str,
+        resource_url: str,
+    ) -> tuple[list[dict[str, Any]] | None, str | None]:
+        """Fetch Container Analysis VULNERABILITY occurrences for a single container image URI.
+
+        Returns ``(occurrences, unavailable_reason)``. ``occurrences`` is ``None`` when
+        Container Analysis is unavailable/forbidden for ``registry_project``.
+        """
+        if self._vulnerability_fetcher is not None:
+            return self._vulnerability_fetcher(registry_project, resource_url), None
+
+        # Keep offline unit tests deterministic when fake GCP clients are injected without credentials.
+        if (
+            (self._uses_injected_run_client or self._uses_injected_appengine_services_client)
+            and self._credentials is None
+        ):
+            return None, "skipped_offline_mock"
+
+        session = self._get_authorized_session()
+        url = f"https://containeranalysis.googleapis.com/v1/projects/{registry_project}/occurrences"
+        escaped_url = escape_filter_value(resource_url)
+        filter_expr = f'kind="VULNERABILITY" AND resourceUrl="{escaped_url}"'
+
+        all_occurrences: list[dict[str, Any]] = []
+        page_token: str | None = None
+        for _ in range(3):
+            params: dict[str, Any] = {"filter": filter_expr, "pageSize": 1000}
+            if page_token:
+                params["pageToken"] = page_token
+            resp = session.get(url, params=params, timeout=15)
+            if resp.status_code in {403, 404}:
+                return (
+                    None,
+                    f"Container Analysis API unavailable for project '{registry_project}' "
+                    "(enable containeranalysis.googleapis.com and grant "
+                    "roles/containeranalysis.occurrences.viewer).",
+                )
+            if resp.status_code != 200:
+                raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
+            payload = resp.json()
+            all_occurrences.extend(payload.get("occurrences") or [])
+            page_token = payload.get("nextPageToken")
+            if not page_token:
+                break
+
+        return all_occurrences, None
+
+    def _enrich_services_with_vulnerabilities(
+        self,
+        project_id: str,
+        services: list[DiscoveredService],
+    ) -> tuple[list[DiscoveredService], list[str]]:
+        """Attach vulnerability findings, counts, and affected versions to discovered services."""
+        if not services:
+            return services, []
+
+        warnings: list[str] = []
+        now_utc = to_utc_datetime(self._now_fn())
+        assert now_utc is not None
+        today = now_utc.date()
+
+        # Collect unique GCP container image URIs across all services to deduplicate API calls.
+        unique_images: dict[str, tuple[str, str]] = {}
+        for svc in services:
+            for target in svc.version_targets:
+                if target.image_uri:
+                    normalized = normalize_container_image_uri(target.image_uri, project_id)
+                    if normalized is not None:
+                        unique_images[target.image_uri] = normalized
+
+        # Query Container Analysis concurrently, short-circuiting any project returning 403/404.
+        occurrences_by_image: dict[str, list[dict[str, Any]]] = {}
+        unavailable_projects: dict[str, str] = {}
+        image_errors: dict[str, str] = {}
+        short_circuit_lock = threading.Lock()
+
+        def _fetch_one_image(raw_uri: str, resource_url: str, registry_project: str) -> None:
+            with short_circuit_lock:
+                if registry_project in unavailable_projects:
+                    return
+            try:
+                occs, unavail_msg = self._query_container_analysis_occurrences(
+                    registry_project, resource_url
+                )
+                if unavail_msg is not None:
+                    with short_circuit_lock:
+                        unavailable_projects.setdefault(registry_project, unavail_msg)
+                    return
+                with short_circuit_lock:
+                    occurrences_by_image[raw_uri] = occs or []
+            except Exception as exc:
+                logger.debug("Container Analysis lookup failed for '%s': %s", resource_url, exc)
+                with short_circuit_lock:
+                    image_errors[raw_uri] = str(exc)
+
+        if unique_images:
+            # Probe one image per distinct registry project first to avoid 40x 403 storms if disabled.
+            probed_images: set[str] = set()
+            by_reg_proj: dict[str, list[tuple[str, str]]] = {}
+            for raw_uri, (res_url, reg_proj) in unique_images.items():
+                by_reg_proj.setdefault(reg_proj, []).append((raw_uri, res_url))
+
+            for reg_proj, items in by_reg_proj.items():
+                first_raw, first_res = items[0]
+                _fetch_one_image(first_raw, first_res, reg_proj)
+                probed_images.add(first_raw)
+
+            remaining_images = [
+                (raw_uri, res_url, reg_proj)
+                for raw_uri, (res_url, reg_proj) in unique_images.items()
+                if raw_uri not in probed_images and reg_proj not in unavailable_projects
+            ]
+            if remaining_images:
+                workers = min(max(self.max_concurrency, 6), len(remaining_images))
+                with ThreadPoolExecutor(max_workers=workers) as executor:
+                    futs = [
+                        executor.submit(_fetch_one_image, raw_uri, res_url, reg_proj)
+                        for raw_uri, res_url, reg_proj in remaining_images
+                    ]
+                    for fut in as_completed(futs):
+                        fut.result()
+
+        for msg in unavailable_projects.values():
+            if msg != "skipped_offline_mock" and msg not in warnings:
+                warnings.append(msg)
+
+        enriched: list[DiscoveredService] = []
+        for svc in services:
+            findings: list[VulnerabilityFinding] = []
+            had_successful_check = False
+            had_unavailable_check = False
+            had_error_check = False
+
+            for target in svc.version_targets:
+                # 1. App Engine runtime End-of-Support security check
+                if target.runtime:
+                    had_successful_check = True
+                    eos_finding = check_runtime_eos_vulnerability(
+                        target.runtime, target.service_version, today
+                    )
+                    if eos_finding is not None:
+                        findings.append(eos_finding)
+
+                # 2. Container Analysis CVE scan (Cloud Run & containerized App Engine)
+                if target.image_uri:
+                    normalized = normalize_container_image_uri(target.image_uri, project_id)
+                    if normalized is None:
+                        continue
+                    _, reg_proj = normalized
+                    if reg_proj in unavailable_projects:
+                        had_unavailable_check = True
+                    elif target.image_uri in image_errors:
+                        had_error_check = True
+                    elif target.image_uri in occurrences_by_image:
+                        had_successful_check = True
+                        findings.extend(
+                            parse_container_analysis_occurrences(
+                                occurrences_by_image[target.image_uri],
+                                target.service_version,
+                            )
+                        )
+
+            # Deduplicate across container images & sort highest severity first
+            deduped_findings: list[VulnerabilityFinding] = []
+            seen_findings: set[tuple[str, str, str | None, str | None]] = set()
+            for f in findings:
+                fkey = (f.service_version, f.id, f.package, f.affected_version)
+                if fkey not in seen_findings:
+                    seen_findings.add(fkey)
+                    deduped_findings.append(f)
+
+            deduped_findings.sort(
+                key=lambda f: (
+                    _SEVERITY_RANK.get(f.severity, 99),
+                    -(f.cvss_score or 0.0),
+                    f.id,
+                    f.service_version,
+                )
+            )
+
+            severity_counts: dict[str, int] = {}
+            vuln_versions: list[str] = []
+            for f in deduped_findings:
+                severity_counts[f.severity] = severity_counts.get(f.severity, 0) + 1
+                if f.service_version and f.service_version not in vuln_versions:
+                    vuln_versions.append(f.service_version)
+
+            if deduped_findings:
+                has_vulns: bool | None = True
+                vuln_count: int | None = len(deduped_findings)
+                scan_status = "scanned"
+            elif had_successful_check:
+                has_vulns = False
+                vuln_count = 0
+                scan_status = "scanned"
+            elif had_unavailable_check:
+                has_vulns = None
+                vuln_count = None
+                scan_status = "unavailable"
+            elif had_error_check:
+                has_vulns = None
+                vuln_count = None
+                scan_status = "error"
+            else:
+                has_vulns = None
+                vuln_count = None
+                scan_status = "unscanned"
+
+            enriched.append(
+                replace(
+                    svc,
+                    has_vulnerabilities=has_vulns,
+                    vulnerability_count=vuln_count,
+                    vulnerable_versions=tuple(vuln_versions),
+                    vulnerability_severity_counts=severity_counts,
+                    vulnerability_scan_status=scan_status,
+                    vulnerabilities=tuple(deduped_findings[:_MAX_STORED_VULN_FINDINGS]),
+                )
+            )
+
+        return enriched, warnings
 
     def _fetch_logging_page(
         self,
@@ -1307,6 +1963,12 @@ class GCPLogAccessAnalyzer:
                 days_since_last_access=days_since,
                 last_deployed_at=service.last_deployed_at,
                 deployed_by=service.deployed_by,
+                has_vulnerabilities=service.has_vulnerabilities,
+                vulnerability_count=service.vulnerability_count,
+                vulnerable_versions=service.vulnerable_versions,
+                vulnerability_severity_counts=dict(service.vulnerability_severity_counts),
+                vulnerability_scan_status=service.vulnerability_scan_status,
+                vulnerabilities=service.vulnerabilities,
                 latest_log=summary,
                 log_fetch_error=None,
             )
@@ -1320,6 +1982,12 @@ class GCPLogAccessAnalyzer:
             days_since_last_access=None,
             last_deployed_at=service.last_deployed_at,
             deployed_by=service.deployed_by,
+            has_vulnerabilities=service.has_vulnerabilities,
+            vulnerability_count=service.vulnerability_count,
+            vulnerable_versions=service.vulnerable_versions,
+            vulnerability_severity_counts=dict(service.vulnerability_severity_counts),
+            vulnerability_scan_status=service.vulnerability_scan_status,
+            vulnerabilities=service.vulnerabilities,
             latest_log=None,
             log_fetch_error=error,
         )
@@ -1488,6 +2156,19 @@ class GCPLogAccessAnalyzer:
         return unique
 
     @staticmethod
+    def _serialize_vulnerability_finding(f: VulnerabilityFinding) -> dict[str, Any]:
+        return {
+            "id": f.id,
+            "severity": f.severity,
+            "service_version": f.service_version,
+            "package": f.package,
+            "affected_version": f.affected_version,
+            "fixed_version": f.fixed_version,
+            "cvss_score": f.cvss_score,
+            "source": f.source,
+        }
+
+    @staticmethod
     def _serialize_discovered_service(svc: DiscoveredService) -> dict[str, Any]:
         return {
             "platform": svc.platform.value,
@@ -1499,6 +2180,15 @@ class GCPLogAccessAnalyzer:
             "days_since_last_access": None,
             "last_deployed_at": svc.last_deployed_at.isoformat() if svc.last_deployed_at else None,
             "deployed_by": svc.deployed_by,
+            "has_vulnerabilities": svc.has_vulnerabilities,
+            "vulnerability_count": svc.vulnerability_count,
+            "vulnerable_versions": list(svc.vulnerable_versions),
+            "vulnerability_severity_counts": dict(svc.vulnerability_severity_counts),
+            "vulnerability_scan_status": svc.vulnerability_scan_status,
+            "vulnerabilities": [
+                GCPLogAccessAnalyzer._serialize_vulnerability_finding(f)
+                for f in svc.vulnerabilities
+            ],
             "latest_log": None,
             "log_fetch_error": None,
             "status": "pending",
@@ -1533,6 +2223,15 @@ class GCPLogAccessAnalyzer:
             "days_since_last_access": rec.days_since_last_access,
             "last_deployed_at": rec.last_deployed_at.isoformat() if rec.last_deployed_at else None,
             "deployed_by": rec.deployed_by,
+            "has_vulnerabilities": rec.has_vulnerabilities,
+            "vulnerability_count": rec.vulnerability_count,
+            "vulnerable_versions": list(rec.vulnerable_versions),
+            "vulnerability_severity_counts": dict(rec.vulnerability_severity_counts),
+            "vulnerability_scan_status": rec.vulnerability_scan_status,
+            "vulnerabilities": [
+                GCPLogAccessAnalyzer._serialize_vulnerability_finding(f)
+                for f in rec.vulnerabilities
+            ],
             "latest_log": latest_dict,
             "log_fetch_error": rec.log_fetch_error,
             "status": "checked",
@@ -1735,6 +2434,8 @@ class GCPLogAccessAnalyzer:
         app_engine_count = sum(1 for r in sorted_records if r.platform == Platform.APP_ENGINE)
         with_access = sum(1 for r in sorted_records if r.last_access_timestamp is not None)
         without_access = len(sorted_records) - with_access
+        with_vulns = sum(1 for r in sorted_records if r.has_vulnerabilities is True)
+        total_vulns = sum(r.vulnerability_count or 0 for r in sorted_records)
 
         summary = AccessReportSummary(
             total_services=len(sorted_records),
@@ -1742,6 +2443,8 @@ class GCPLogAccessAnalyzer:
             app_engine_services=app_engine_count,
             services_with_recent_access=with_access,
             services_without_recent_access=without_access,
+            services_with_vulnerabilities=with_vulns,
+            total_vulnerabilities=total_vulns,
         )
 
         report = ServiceAccessReport(
@@ -1767,6 +2470,8 @@ class GCPLogAccessAnalyzer:
                     "app_engine_services": summary.app_engine_services,
                     "services_with_recent_access": summary.services_with_recent_access,
                     "services_without_recent_access": summary.services_without_recent_access,
+                    "services_with_vulnerabilities": summary.services_with_vulnerabilities,
+                    "total_vulnerabilities": summary.total_vulnerabilities,
                 },
                 "warnings": warnings,
             },

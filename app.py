@@ -65,6 +65,17 @@ class LatestLogResponse(BaseModel):
     revision_or_version: str | None = None
 
 
+class VulnerabilityFindingResponse(BaseModel):
+    id: str
+    severity: str
+    service_version: str
+    package: str | None = None
+    affected_version: str | None = None
+    fixed_version: str | None = None
+    cvss_score: float | None = None
+    source: str = "artifact_analysis"
+
+
 class ServiceLastAccessItem(BaseModel):
     platform: Platform
     service_name: str
@@ -87,6 +98,21 @@ class ServiceLastAccessItem(BaseModel):
         default=None,
         description="Principal/email that last deployed or modified the service.",
     )
+    has_vulnerabilities: bool | None = Field(
+        default=None,
+        description="True if vulnerabilities were detected, False if scanned clean, null if scan unavailable/unscanned.",
+    )
+    vulnerability_count: int | None = Field(
+        default=None,
+        description="Total number of detected vulnerabilities across active service versions.",
+    )
+    vulnerable_versions: list[str] = Field(
+        default_factory=list,
+        description="Service revisions/versions affected by detected vulnerabilities.",
+    )
+    vulnerability_severity_counts: dict[str, int] = Field(default_factory=dict)
+    vulnerability_scan_status: str | None = None
+    vulnerabilities: list[VulnerabilityFindingResponse] = Field(default_factory=list)
     latest_log: LatestLogResponse | None = None
     log_fetch_error: str | None = None
 
@@ -97,6 +123,8 @@ class ReportSummaryResponse(BaseModel):
     app_engine_services: int
     services_with_recent_access: int
     services_without_recent_access: int
+    services_with_vulnerabilities: int = 0
+    total_vulnerabilities: int = 0
 
 
 class ServiceLastAccessReportResponse(BaseModel):
@@ -118,6 +146,11 @@ class CheckLogsServiceInput(BaseModel):
     url: str | None = None
     last_deployed_at: datetime | None = None
     deployed_by: str | None = None
+    has_vulnerabilities: bool | None = None
+    vulnerability_count: int | None = None
+    vulnerable_versions: list[str] = Field(default_factory=list)
+    vulnerability_severity_counts: dict[str, int] = Field(default_factory=dict)
+    vulnerability_scan_status: str | None = None
 
 
 class CheckLogsBatchRequest(BaseModel):
@@ -175,6 +208,24 @@ def _to_response_model(
                 days_since_last_access=svc.days_since_last_access,
                 last_deployed_at=svc.last_deployed_at,
                 deployed_by=svc.deployed_by,
+                has_vulnerabilities=svc.has_vulnerabilities,
+                vulnerability_count=svc.vulnerability_count,
+                vulnerable_versions=list(svc.vulnerable_versions),
+                vulnerability_severity_counts=dict(svc.vulnerability_severity_counts),
+                vulnerability_scan_status=svc.vulnerability_scan_status,
+                vulnerabilities=[
+                    VulnerabilityFindingResponse(
+                        id=f.id,
+                        severity=f.severity,
+                        service_version=f.service_version,
+                        package=f.package,
+                        affected_version=f.affected_version,
+                        fixed_version=f.fixed_version,
+                        cvss_score=f.cvss_score,
+                        source=f.source,
+                    )
+                    for f in svc.vulnerabilities
+                ],
                 latest_log=latest_log,
                 log_fetch_error=svc.log_fetch_error,
             )
@@ -193,6 +244,8 @@ def _to_response_model(
             app_engine_services=report.summary.app_engine_services,
             services_with_recent_access=report.summary.services_with_recent_access,
             services_without_recent_access=report.summary.services_without_recent_access,
+            services_with_vulnerabilities=report.summary.services_with_vulnerabilities,
+            total_vulnerabilities=report.summary.total_vulnerabilities,
         ),
         services=items,
         warnings=report.warnings,
@@ -490,6 +543,11 @@ async def check_services_logs_batch(
             url=item.url,
             last_deployed_at=to_utc_datetime(item.last_deployed_at),
             deployed_by=item.deployed_by,
+            has_vulnerabilities=item.has_vulnerabilities,
+            vulnerability_count=item.vulnerability_count,
+            vulnerable_versions=tuple(item.vulnerable_versions),
+            vulnerability_severity_counts=dict(item.vulnerability_severity_counts),
+            vulnerability_scan_status=item.vulnerability_scan_status,
         )
         for item in payload.services
     ]

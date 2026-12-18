@@ -29,11 +29,13 @@ Enable these APIs in your target project:
 - `run.googleapis.com` (Cloud Run Admin API)
 - `appengine.googleapis.com` (App Engine Admin API)
 - `logging.googleapis.com` (Cloud Logging API)
+- `containeranalysis.googleapis.com` (Artifact / Container Analysis API — for container CVE vulnerability scanning)
 
 Grant the caller / runtime service account these read-only roles:
-- `roles/run.viewer` — list Cloud Run services
-- `roles/appengine.appViewer` — list App Engine services and application metadata
+- `roles/run.viewer` — list Cloud Run services and revisions
+- `roles/appengine.appViewer` — list App Engine services, versions, and application metadata
 - `roles/logging.viewer` — read Cloud Logging entries
+- `roles/containeranalysis.occurrences.viewer` — read Artifact / Container Analysis vulnerability occurrences (optional; App Engine End-of-Support runtime checks run even without it)
 
 ## Local Setup
 
