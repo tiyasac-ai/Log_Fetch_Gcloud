@@ -978,6 +978,108 @@ class AnalyzerEndToEndTests(unittest.TestCase):
         self.assertIn('"has_vulnerabilities"', html)
         self.assertIn('"vulnerability_count"', html)
         self.assertIn('"vulnerable_versions"', html)
+        self.assertIn("External Image", html)
+
+    def test_external_registry_images_do_not_emit_unactionable_warnings(self):
+        """External / Google-managed registry images should be marked external_image
+        without emitting misleading 'enable containeranalysis.googleapis.com' warnings."""
+        img_own = "us-central1-docker.pkg.dev/demo-proj/apps/my-app@sha256:1111"
+        img_google_managed = "us-docker.pkg.dev/cloudrun/container/hello"
+        img_other_external = "us-central1-docker.pkg.dev/other-org-proj/apps/third-party@sha256:2222"
+
+        run_client = _FakeRunClient(
+            by_parent={
+                "projects/demo-proj/locations/-": [
+                    SimpleNamespace(
+                        name="projects/demo-proj/locations/us-central1/services/own-svc",
+                        uri="https://own-svc.run.app",
+                        update_time=None,
+                        latest_ready_revision="projects/demo-proj/locations/us-central1/services/own-svc/revisions/own-svc-00001",
+                        traffic=[],
+                        template=SimpleNamespace(containers=[SimpleNamespace(image=img_own)]),
+                    ),
+                    SimpleNamespace(
+                        name="projects/demo-proj/locations/us-central1/services/hello-svc",
+                        uri="https://hello-svc.run.app",
+                        update_time=None,
+                        latest_ready_revision="projects/demo-proj/locations/us-central1/services/hello-svc/revisions/hello-svc-00001",
+                        traffic=[],
+                        template=SimpleNamespace(containers=[SimpleNamespace(image=img_google_managed)]),
+                    ),
+                    SimpleNamespace(
+                        name="projects/demo-proj/locations/us-central1/services/ext-svc",
+                        uri="https://ext-svc.run.app",
+                        update_time=None,
+                        latest_ready_revision="projects/demo-proj/locations/us-central1/services/ext-svc/revisions/ext-svc-00001",
+                        traffic=[],
+                        template=SimpleNamespace(containers=[SimpleNamespace(image=img_other_external)]),
+                    ),
+                ]
+            }
+        )
+
+        queried_projects: list[str] = []
+
+        def fake_query(registry_project: str, resource_url: str):
+            queried_projects.append(registry_project)
+            if registry_project == "demo-proj":
+                return [], None
+            return (
+                None,
+                f"Container Analysis API unavailable for project '{registry_project}' "
+                "(enable containeranalysis.googleapis.com and grant "
+                "roles/containeranalysis.occurrences.viewer).",
+            )
+
+        analyzer = GCPLogAccessAnalyzer(
+            config=AppConfig(project_id="demo-proj"),
+            run_client=run_client,
+            appengine_services_client=_FakeAppEngineServicesClient(services=[]),
+            appengine_apps_client=_FakeAppEngineAppsClient(),
+            logging_client=_FakeLoggingClient(entries_by_service={}),
+            logging_min_interval_seconds=0.0,
+            now_fn=lambda: datetime(2026, 12, 18, 12, 0, 0, tzinfo=timezone.utc),
+            sleep_fn=lambda _: None,
+        )
+        analyzer._query_container_analysis_occurrences = fake_query
+
+        report = analyzer.get_services_last_access(project_id="demo-proj", platforms=[Platform.CLOUD_RUN])
+
+        # Known Google-managed registry ('cloudrun') skipped without even querying;
+        # other external registry ('other-org-proj') probed once and suppressed cleanly.
+        self.assertNotIn("cloudrun", queried_projects)
+        self.assertIn("demo-proj", queried_projects)
+        self.assertIn("other-org-proj", queried_projects)
+        self.assertEqual(report.warnings, [])
+
+        by_name = {s.service_name: s for s in report.services}
+        self.assertEqual(by_name["own-svc"].vulnerability_scan_status, "scanned")
+        self.assertFalse(by_name["own-svc"].has_vulnerabilities)
+        self.assertEqual(by_name["hello-svc"].vulnerability_scan_status, "external_image")
+        self.assertIsNone(by_name["hello-svc"].has_vulnerabilities)
+        self.assertEqual(by_name["ext-svc"].vulnerability_scan_status, "external_image")
+        self.assertIsNone(by_name["ext-svc"].has_vulnerabilities)
+
+        csv_rows = {row["service_name"]: row for row in csv.DictReader(io.StringIO(render_report_csv(report)))}
+        self.assertEqual(csv_rows["hello-svc"]["has_vulnerabilities"], "External Image")
+        self.assertEqual(csv_rows["hello-svc"]["vulnerability_scan_status"], "external_image")
+        self.assertEqual(csv_rows["ext-svc"]["has_vulnerabilities"], "External Image")
+
+        # Conversely, if the TARGET project itself returns 403, the warning MUST still be emitted.
+        def fake_query_target_forbidden(registry_project: str, resource_url: str):
+            return (
+                None,
+                f"Container Analysis API unavailable for project '{registry_project}' "
+                "(enable containeranalysis.googleapis.com and grant "
+                "roles/containeranalysis.occurrences.viewer).",
+            )
+
+        analyzer._query_container_analysis_occurrences = fake_query_target_forbidden
+        report_forbidden = analyzer.get_services_last_access(project_id="demo-proj", platforms=[Platform.CLOUD_RUN])
+        self.assertEqual(len(report_forbidden.warnings), 1)
+        self.assertIn("demo-proj", report_forbidden.warnings[0])
+        by_name_f = {s.service_name: s for s in report_forbidden.services}
+        self.assertEqual(by_name_f["own-svc"].vulnerability_scan_status, "unavailable")
 
     def test_stream_services_last_access_emits_incremental_events(self):
         run_client = _FakeRunClient(

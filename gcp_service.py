@@ -772,11 +772,36 @@ def sort_service_records(
     )
 
 
+# Google-managed public Artifact Registry / GCR projects whose Container Analysis
+# occurrences are not readable by external consumer projects (always HTTP 403).
+EXTERNAL_GOOGLE_REGISTRY_PROJECTS: frozenset[str] = frozenset(
+    {
+        "ai-studio-registry-prod",
+        "cloud-builders",
+        "cloud-marketplace",
+        "cloud-marketplace-containers",
+        "cloud-ops-agents-artifacts",
+        "cloudrun",
+        "deeplearning-platform-release",
+        "distroless",
+        "gcr-cleaner",
+        "gke-release",
+        "google-containers",
+        "google-samples",
+        "kaniko-project",
+        "serverless-runtimes",
+        "vertex-ai",
+    }
+)
+
+
 def _format_has_vulnerabilities_csv(value: bool | None, scan_status: str | None) -> str:
     if value is True:
         return "Yes"
     if value is False:
         return "No"
+    if scan_status == "external_image":
+        return "External Image"
     if scan_status == "unavailable":
         return "Unavailable"
     if scan_status == "unscanned":
@@ -1727,12 +1752,23 @@ class GCPLogAccessAnalyzer:
         # Query Container Analysis concurrently, short-circuiting any project returning 403/404.
         occurrences_by_image: dict[str, list[dict[str, Any]]] = {}
         unavailable_projects: dict[str, str] = {}
+        external_unavailable_projects: set[str] = set()
         image_errors: dict[str, str] = {}
         short_circuit_lock = threading.Lock()
 
+        # Skip wasted 403 round-trips for known Google-managed public image projects
+        # (unless a custom vulnerability_fetcher is injected in unit tests).
+        if self._vulnerability_fetcher is None:
+            for _, (_, reg_proj) in unique_images.items():
+                if reg_proj != project_id and reg_proj in EXTERNAL_GOOGLE_REGISTRY_PROJECTS:
+                    external_unavailable_projects.add(reg_proj)
+
         def _fetch_one_image(raw_uri: str, resource_url: str, registry_project: str) -> None:
             with short_circuit_lock:
-                if registry_project in unavailable_projects:
+                if (
+                    registry_project in unavailable_projects
+                    or registry_project in external_unavailable_projects
+                ):
                     return
             try:
                 occs, unavail_msg = self._query_container_analysis_occurrences(
@@ -1740,7 +1776,15 @@ class GCPLogAccessAnalyzer:
                 )
                 if unavail_msg is not None:
                     with short_circuit_lock:
-                        unavailable_projects.setdefault(registry_project, unavail_msg)
+                        if registry_project != project_id and unavail_msg != "skipped_offline_mock":
+                            external_unavailable_projects.add(registry_project)
+                            logger.info(
+                                "Skipping Container Analysis for external registry project '%s' (not accessible from '%s').",
+                                registry_project,
+                                project_id,
+                            )
+                        else:
+                            unavailable_projects.setdefault(registry_project, unavail_msg)
                     return
                 with short_circuit_lock:
                     occurrences_by_image[raw_uri] = occs or []
@@ -1754,6 +1798,8 @@ class GCPLogAccessAnalyzer:
             probed_images: set[str] = set()
             by_reg_proj: dict[str, list[tuple[str, str]]] = {}
             for raw_uri, (res_url, reg_proj) in unique_images.items():
+                if reg_proj in external_unavailable_projects:
+                    continue
                 by_reg_proj.setdefault(reg_proj, []).append((raw_uri, res_url))
 
             for reg_proj, items in by_reg_proj.items():
@@ -1764,7 +1810,9 @@ class GCPLogAccessAnalyzer:
             remaining_images = [
                 (raw_uri, res_url, reg_proj)
                 for raw_uri, (res_url, reg_proj) in unique_images.items()
-                if raw_uri not in probed_images and reg_proj not in unavailable_projects
+                if raw_uri not in probed_images
+                and reg_proj not in unavailable_projects
+                and reg_proj not in external_unavailable_projects
             ]
             if remaining_images:
                 workers = min(max(self.max_concurrency, 6), len(remaining_images))
@@ -1776,8 +1824,9 @@ class GCPLogAccessAnalyzer:
                     for fut in as_completed(futs):
                         fut.result()
 
-        for msg in unavailable_projects.values():
-            if msg != "skipped_offline_mock" and msg not in warnings:
+        # Only surface actionable Container Analysis warnings for the target project itself.
+        for reg_proj, msg in unavailable_projects.items():
+            if reg_proj == project_id and msg != "skipped_offline_mock" and msg not in warnings:
                 warnings.append(msg)
 
         enriched: list[DiscoveredService] = []
@@ -1785,6 +1834,7 @@ class GCPLogAccessAnalyzer:
             findings: list[VulnerabilityFinding] = []
             had_successful_check = False
             had_unavailable_check = False
+            had_external_image_check = False
             had_error_check = False
 
             for target in svc.version_targets:
@@ -1803,7 +1853,9 @@ class GCPLogAccessAnalyzer:
                     if normalized is None:
                         continue
                     _, reg_proj = normalized
-                    if reg_proj in unavailable_projects:
+                    if reg_proj in external_unavailable_projects:
+                        had_external_image_check = True
+                    elif reg_proj in unavailable_projects:
                         had_unavailable_check = True
                     elif target.image_uri in image_errors:
                         had_error_check = True
@@ -1853,6 +1905,10 @@ class GCPLogAccessAnalyzer:
                 has_vulns = None
                 vuln_count = None
                 scan_status = "unavailable"
+            elif had_external_image_check:
+                has_vulns = None
+                vuln_count = None
+                scan_status = "external_image"
             elif had_error_check:
                 has_vulns = None
                 vuln_count = None

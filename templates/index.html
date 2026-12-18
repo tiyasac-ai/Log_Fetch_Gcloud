@@ -1371,6 +1371,7 @@
     function formatHasVulnsLabel(svc) {
       if (svc.has_vulnerabilities === true) return "Yes";
       if (svc.has_vulnerabilities === false) return "No";
+      if (svc.vulnerability_scan_status === "external_image") return "External Image";
       if (svc.vulnerability_scan_status === "unavailable") return "Unavailable";
       if (svc.vulnerability_scan_status === "unscanned") return "Unscanned";
       return "";
@@ -1626,12 +1627,18 @@
             hasVulnHtml = `<span class="badge badge-ok">No</span>`;
           } else {
             const label =
-              svc.vulnerability_scan_status === "unavailable"
-                ? "Unavailable"
-                : svc.vulnerability_scan_status === "unscanned"
-                  ? "Unscanned"
-                  : "N/A";
-            hasVulnHtml = `<span class="badge badge-idle" title="Container Analysis scan ${escapeHtml(svc.vulnerability_scan_status || "not available")}">${escapeHtml(label)}</span>`;
+              svc.vulnerability_scan_status === "external_image"
+                ? "External Image"
+                : svc.vulnerability_scan_status === "unavailable"
+                  ? "Unavailable"
+                  : svc.vulnerability_scan_status === "unscanned"
+                    ? "Unscanned"
+                    : "N/A";
+            const tooltip =
+              svc.vulnerability_scan_status === "external_image"
+                ? "Image hosted in an external or Google-managed registry; Container Analysis occurrences are not accessible from this project"
+                : `Container Analysis scan ${svc.vulnerability_scan_status || "not available"}`;
+            hasVulnHtml = `<span class="badge badge-idle" title="${escapeHtml(tooltip)}">${escapeHtml(label)}</span>`;
           }
 
           let vulnCountHtml;
@@ -1756,7 +1763,7 @@
             </li>
             <li class="detail-row">
               <span class="detail-key">Scan Status</span>
-              <span class="detail-val">${escapeHtml(svc.vulnerability_scan_status || "—")}</span>
+              <span class="detail-val">${escapeHtml(svc.vulnerability_scan_status === "external_image" ? "External Image (managed/public registry)" : (svc.vulnerability_scan_status || "—"))}</span>
             </li>
             ${
               sevSummary
