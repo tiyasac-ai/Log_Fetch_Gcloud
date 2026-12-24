@@ -27,6 +27,7 @@ from gcp_service import (
     Platform,
     ServiceAccessReport,
     SortOrder,
+    is_finding_fixable,
     render_report_csv,
     to_utc_datetime,
 )
@@ -72,6 +73,7 @@ class VulnerabilityFindingResponse(BaseModel):
     package: str | None = None
     affected_version: str | None = None
     fixed_version: str | None = None
+    fix_available: bool = False
     cvss_score: float | None = None
     source: str = "artifact_analysis"
 
@@ -106,6 +108,18 @@ class ServiceLastAccessItem(BaseModel):
         default=None,
         description="Total number of detected vulnerabilities across active service versions.",
     )
+    fixable_vulnerability_count: int | None = Field(
+        default=None,
+        description="Number of detected vulnerabilities that have an identified fix available.",
+    )
+    unfixable_vulnerability_count: int | None = Field(
+        default=None,
+        description="Number of detected vulnerabilities with no fix currently identified.",
+    )
+    fix_availability: str | None = Field(
+        default=None,
+        description="Fix status for vulnerable services: 'all', 'partial', 'none', or null if clean/unscanned.",
+    )
     vulnerable_versions: list[str] = Field(
         default_factory=list,
         description="Service revisions/versions affected by detected vulnerabilities.",
@@ -125,6 +139,8 @@ class ReportSummaryResponse(BaseModel):
     services_without_recent_access: int
     services_with_vulnerabilities: int = 0
     total_vulnerabilities: int = 0
+    services_with_fixes_available: int = 0
+    services_without_fixes: int = 0
 
 
 class ServiceLastAccessReportResponse(BaseModel):
@@ -148,6 +164,9 @@ class CheckLogsServiceInput(BaseModel):
     deployed_by: str | None = None
     has_vulnerabilities: bool | None = None
     vulnerability_count: int | None = None
+    fixable_vulnerability_count: int | None = None
+    unfixable_vulnerability_count: int | None = None
+    fix_availability: str | None = None
     vulnerable_versions: list[str] = Field(default_factory=list)
     vulnerability_severity_counts: dict[str, int] = Field(default_factory=dict)
     vulnerability_scan_status: str | None = None
@@ -161,6 +180,25 @@ class CheckLogsBatchRequest(BaseModel):
     log_scope: LogScope = LogScope.REQUESTS
     include_latest_log: bool = True
     max_seconds: float = Field(default=10.0, ge=1.0, le=45.0)
+
+
+class CheckVulnsServiceInput(BaseModel):
+    platform: Platform
+    service_name: str
+    location: str | None = None
+    url: str | None = None
+    last_deployed_at: datetime | None = None
+    deployed_by: str | None = None
+    pending_revisions: list[str] = Field(default_factory=list)
+    template_images: list[str] = Field(default_factory=list)
+    active_versions: list[str] = Field(default_factory=list)
+
+
+class CheckVulnsBatchRequest(BaseModel):
+    project_id: str | None = None
+    platform: Platform
+    services: list[CheckVulnsServiceInput] = Field(default_factory=list, max_length=60)
+    force_refresh: bool = False
 
 
 app = FastAPI(
@@ -210,6 +248,9 @@ def _to_response_model(
                 deployed_by=svc.deployed_by,
                 has_vulnerabilities=svc.has_vulnerabilities,
                 vulnerability_count=svc.vulnerability_count,
+                fixable_vulnerability_count=svc.fixable_vulnerability_count,
+                unfixable_vulnerability_count=svc.unfixable_vulnerability_count,
+                fix_availability=svc.fix_availability,
                 vulnerable_versions=list(svc.vulnerable_versions),
                 vulnerability_severity_counts=dict(svc.vulnerability_severity_counts),
                 vulnerability_scan_status=svc.vulnerability_scan_status,
@@ -221,6 +262,7 @@ def _to_response_model(
                         package=f.package,
                         affected_version=f.affected_version,
                         fixed_version=f.fixed_version,
+                        fix_available=is_finding_fixable(f),
                         cvss_score=f.cvss_score,
                         source=f.source,
                     )
@@ -246,6 +288,8 @@ def _to_response_model(
             services_without_recent_access=report.summary.services_without_recent_access,
             services_with_vulnerabilities=report.summary.services_with_vulnerabilities,
             total_vulnerabilities=report.summary.total_vulnerabilities,
+            services_with_fixes_available=report.summary.services_with_fixes_available,
+            services_without_fixes=report.summary.services_without_fixes,
         ),
         services=items,
         warnings=report.warnings,
@@ -320,6 +364,7 @@ async def api_info() -> dict[str, object]:
             "health": "/health",
             "config_summary": "/api/v1/config-summary",
             "discover_services": "/api/v1/services/discover",
+            "check_vulnerabilities_batch": "/api/v1/services/check-vulnerabilities",
             "check_logs_batch": "/api/v1/services/check-logs",
             "all_services": "/api/v1/services/last-access",
             "stream_services": "/api/v1/services/last-access/stream",
@@ -502,6 +547,12 @@ async def discover_all_services(
     regions: Annotated[list[str] | None, Query()] = None,
     lookback_days: Annotated[int, Query(ge=1, le=3650)] = DEFAULT_LOOKBACK_DAYS,
     log_scope: Annotated[LogScope, Query()] = LogScope.REQUESTS,
+    fast: Annotated[
+        bool,
+        Query(
+            description="When true, skip inline revision/version metadata and vulnerability scans for immediate rendering."
+        ),
+    ] = False,
     analyzer: GCPLogAccessAnalyzer = Depends(get_analyzer),
 ) -> dict[str, Any]:
     selected_platforms = platforms or [Platform.CLOUD_RUN, Platform.APP_ENGINE]
@@ -513,6 +564,7 @@ async def discover_all_services(
             regions=regions,
             lookback_days=lookback_days,
             log_scope=log_scope,
+            fast=fast,
         )
     except (ConfigurationError, ConfigLoadError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -523,6 +575,49 @@ async def discover_all_services(
         raise HTTPException(
             status_code=500,
             detail=f"Failed to discover GCP services: {exc}",
+        ) from exc
+
+
+@app.post(
+    "/api/v1/services/check-vulnerabilities",
+    tags=["services"],
+    summary="Resolve vulnerability findings and fix availability for a batch of services",
+)
+async def check_services_vulnerabilities_batch(
+    payload: CheckVulnsBatchRequest,
+    analyzer: GCPLogAccessAnalyzer = Depends(get_analyzer),
+) -> dict[str, Any]:
+    discovered_batch = [
+        DiscoveredService(
+            platform=payload.platform,
+            service_name=item.service_name,
+            location=item.location,
+            url=item.url,
+            last_deployed_at=to_utc_datetime(item.last_deployed_at),
+            deployed_by=item.deployed_by,
+            pending_revisions=tuple(item.pending_revisions[:5]),
+            template_images=tuple(item.template_images[:10]),
+            active_versions=tuple(item.active_versions[:5]),
+        )
+        for item in payload.services
+    ]
+    try:
+        return await asyncio.to_thread(
+            analyzer.check_services_vulnerabilities_batch,
+            project_id=payload.project_id,
+            platform=payload.platform,
+            services=discovered_batch,
+            force_refresh=payload.force_refresh,
+        )
+    except (ConfigurationError, ConfigLoadError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except AuthenticationError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Unexpected error checking batch service vulnerabilities")
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to check service vulnerabilities: {exc}",
         ) from exc
 
 
@@ -545,6 +640,9 @@ async def check_services_logs_batch(
             deployed_by=item.deployed_by,
             has_vulnerabilities=item.has_vulnerabilities,
             vulnerability_count=item.vulnerability_count,
+            fixable_vulnerability_count=item.fixable_vulnerability_count,
+            unfixable_vulnerability_count=item.unfixable_vulnerability_count,
+            fix_availability=item.fix_availability,
             vulnerable_versions=tuple(item.vulnerable_versions),
             vulnerability_severity_counts=dict(item.vulnerability_severity_counts),
             vulnerability_scan_status=item.vulnerability_scan_status,

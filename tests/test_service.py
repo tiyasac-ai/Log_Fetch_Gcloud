@@ -23,9 +23,11 @@ from gcp_service import (
     LogScope,
     Platform,
     SortOrder,
+    VulnerabilityFinding,
     build_batch_log_filter,
     build_log_filter,
     check_runtime_eos_vulnerability,
+    compute_fix_availability,
     extract_latest_log_summary,
     load_gcp_credentials,
     normalize_container_image_uri,
@@ -73,9 +75,11 @@ class _FakeRunClient:
 class _FakeRunRevisionsClient:
     def __init__(self, by_name: dict[str, Any]):
         self.by_name = by_name
+        self.calls: list[str] = []
 
     def get_revision(self, request: dict):
         name = request["name"]
+        self.calls.append(name)
         if name not in self.by_name:
             raise KeyError(f"Revision not found: {name}")
         return self.by_name[name]
@@ -108,14 +112,17 @@ class _FakeAppEngineVersionsClient:
     def __init__(self, by_name: dict[str, Any] | None = None, by_parent: dict[str, list] | None = None):
         self.by_name = by_name or {}
         self.by_parent = by_parent or {}
+        self.calls: list[str] = []
 
     def get_version(self, request: dict):
         name = request["name"]
+        self.calls.append(name)
         if name not in self.by_name:
             raise KeyError(f"Version not found: {name}")
         return self.by_name[name]
 
     def list_versions(self, request: dict):
+        self.calls.append(request["parent"])
         return list(self.by_parent.get(request["parent"], []))
 
 
@@ -908,12 +915,17 @@ class AnalyzerEndToEndTests(unittest.TestCase):
         report = analyzer.get_services_last_access(project_id="demo-proj")
         self.assertEqual(report.summary.services_with_vulnerabilities, 3)
         self.assertEqual(report.summary.total_vulnerabilities, 4)
+        self.assertEqual(report.summary.services_with_fixes_available, 2)
+        self.assertEqual(report.summary.services_without_fixes, 1)
 
         by_name = {s.service_name: s for s in report.services}
 
-        # Cloud Run billing-api: only billing-api-00012-abc has the 2 CVEs; 00011-xyz is clean
+        # Cloud Run billing-api: 1 fixable (openssl) + 1 unfixable (zlib) -> partial
         self.assertTrue(by_name["billing-api"].has_vulnerabilities)
         self.assertEqual(by_name["billing-api"].vulnerability_count, 2)
+        self.assertEqual(by_name["billing-api"].fixable_vulnerability_count, 1)
+        self.assertEqual(by_name["billing-api"].unfixable_vulnerability_count, 1)
+        self.assertEqual(by_name["billing-api"].fix_availability, "partial")
         self.assertEqual(by_name["billing-api"].vulnerable_versions, ("billing-api-00012-abc",))
         self.assertEqual(
             by_name["billing-api"].vulnerability_severity_counts,
@@ -923,17 +935,26 @@ class AnalyzerEndToEndTests(unittest.TestCase):
         # Cloud Run healthy-api: scanned clean
         self.assertFalse(by_name["healthy-api"].has_vulnerabilities)
         self.assertEqual(by_name["healthy-api"].vulnerability_count, 0)
+        self.assertEqual(by_name["healthy-api"].fixable_vulnerability_count, 0)
+        self.assertEqual(by_name["healthy-api"].unfixable_vulnerability_count, 0)
+        self.assertIsNone(by_name["healthy-api"].fix_availability)
         self.assertEqual(by_name["healthy-api"].vulnerable_versions, ())
         self.assertEqual(by_name["healthy-api"].vulnerability_scan_status, "scanned")
 
-        # App Engine default: v-old (python39 EOS) flagged; v-new (python312) clean
+        # App Engine default: v-old (python39 EOS) flagged; upgradeable -> all
         self.assertTrue(by_name["default"].has_vulnerabilities)
         self.assertEqual(by_name["default"].vulnerability_count, 1)
+        self.assertEqual(by_name["default"].fix_availability, "all")
+        self.assertEqual(by_name["default"].fixable_vulnerability_count, 1)
+        self.assertEqual(by_name["default"].unfixable_vulnerability_count, 0)
         self.assertEqual(by_name["default"].vulnerable_versions, ("v-old (python39)",))
 
-        # App Engine Flex containerized version: 1 CVE from Container Analysis
+        # App Engine Flex containerized version: 1 CVE with no fix -> none
         self.assertTrue(by_name["flex-svc"].has_vulnerabilities)
         self.assertEqual(by_name["flex-svc"].vulnerability_count, 1)
+        self.assertEqual(by_name["flex-svc"].fix_availability, "none")
+        self.assertEqual(by_name["flex-svc"].fixable_vulnerability_count, 0)
+        self.assertEqual(by_name["flex-svc"].unfixable_vulnerability_count, 1)
         self.assertEqual(by_name["flex-svc"].vulnerable_versions, ("v-flex (custom)",))
 
         # Verify CSV export columns & values
@@ -942,6 +963,9 @@ class AnalyzerEndToEndTests(unittest.TestCase):
         for col in (
             "has_vulnerabilities",
             "vulnerability_count",
+            "fix_availability",
+            "fixable_vulnerability_count",
+            "unfixable_vulnerability_count",
             "vulnerable_versions",
             "vulnerability_scan_status",
         ):
@@ -949,15 +973,21 @@ class AnalyzerEndToEndTests(unittest.TestCase):
         csv_rows = {row["service_name"]: row for row in reader}
         self.assertEqual(csv_rows["billing-api"]["has_vulnerabilities"], "Yes")
         self.assertEqual(csv_rows["billing-api"]["vulnerability_count"], "2")
+        self.assertEqual(csv_rows["billing-api"]["fix_availability"], "Partial Fix")
+        self.assertEqual(csv_rows["billing-api"]["fixable_vulnerability_count"], "1")
+        self.assertEqual(csv_rows["billing-api"]["unfixable_vulnerability_count"], "1")
         self.assertEqual(csv_rows["billing-api"]["vulnerable_versions"], "billing-api-00012-abc")
         self.assertEqual(csv_rows["healthy-api"]["has_vulnerabilities"], "No")
         self.assertEqual(csv_rows["healthy-api"]["vulnerability_count"], "0")
+        self.assertEqual(csv_rows["healthy-api"]["fix_availability"], "")
         self.assertEqual(csv_rows["healthy-api"]["vulnerable_versions"], "")
         self.assertEqual(csv_rows["default"]["has_vulnerabilities"], "Yes")
+        self.assertEqual(csv_rows["default"]["fix_availability"], "Fix Available")
         self.assertEqual(csv_rows["default"]["vulnerable_versions"], "v-old (python39)")
+        self.assertEqual(csv_rows["flex-svc"]["fix_availability"], "No Fix")
         self.assertEqual(csv_rows["flex-svc"]["vulnerable_versions"], "v-flex (custom)")
 
-        # Verify dashboard HTML includes vulnerability columns, CSV headers, and per-column sort icons
+        # Verify dashboard HTML includes vulnerability & fix columns, filter, endpoints, CSV headers, and sort icons
         html = (Path(__file__).resolve().parent.parent / "templates" / "index.html").read_text(
             encoding="utf-8"
         )
@@ -968,17 +998,234 @@ class AnalyzerEndToEndTests(unittest.TestCase):
             "deployed_by",
             "has_vulnerabilities",
             "vulnerability_count",
+            "fix_availability",
             "vulnerable_versions",
             "last_access_timestamp",
             "latest_request",
         ):
             self.assertIn(f'data-sort-col="{col}"', html)
+        self.assertIn('id="fixSelect"', html)
+        self.assertIn("/api/v1/services/check-vulnerabilities", html)
         self.assertIn("sort-up", html)
         self.assertIn("sort-down", html)
         self.assertIn('"has_vulnerabilities"', html)
         self.assertIn('"vulnerability_count"', html)
+        self.assertIn('"fix_availability"', html)
+        self.assertIn('"fixable_vulnerability_count"', html)
+        self.assertIn('"unfixable_vulnerability_count"', html)
         self.assertIn('"vulnerable_versions"', html)
         self.assertIn("External Image", html)
+
+    def test_fix_availability_parsing_and_classification(self):
+        occurrences = [
+            {
+                "noteName": "projects/goog-vulnz/notes/CVE-2026-0001",
+                "vulnerability": {
+                    "effectiveSeverity": "HIGH",
+                    "packageIssue": [
+                        {
+                            "affectedPackage": "openssl",
+                            "affectedVersion": {"fullName": "3.0.1"},
+                            "fixedVersion": {"name": "3.0.2", "revision": "r0", "kind": "NORMAL"},
+                            "fixAvailable": True,
+                        }
+                    ],
+                },
+            },
+            {
+                "noteName": "projects/goog-vulnz/notes/CVE-2026-0002",
+                "vulnerability": {
+                    "effectiveSeverity": "MEDIUM",
+                    "packageIssue": [
+                        {
+                            "affectedPackage": "libfoo",
+                            "affectedVersion": {"fullName": "1.0.0"},
+                            "fixedVersion": {"kind": "MAXIMUM"},
+                        }
+                    ],
+                },
+            },
+            {
+                "noteName": "projects/goog-vulnz/notes/CVE-2026-0003",
+                "vulnerability": {
+                    "effectiveSeverity": "LOW",
+                    "packageIssue": [
+                        {
+                            "affectedPackage": "libbar",
+                            "affectedVersion": {"fullName": "2.1.0"},
+                            "fixedVersion": {"fullName": "2.1.1"},
+                            "fixAvailable": False,
+                        }
+                    ],
+                },
+            },
+            {
+                "noteName": "projects/goog-vulnz/notes/CVE-2026-0004",
+                "vulnerability": {
+                    "effectiveSeverity": "HIGH",
+                    "packageIssue": [
+                        {
+                            "affectedPackage": "libbaz",
+                            "affectedVersion": {"fullName": "4.0.0"},
+                            "fixAvailable": True,
+                        }
+                    ],
+                },
+            },
+        ]
+        parsed = {f.id: f for f in parse_container_analysis_occurrences(occurrences, "rev-1")}
+        self.assertTrue(parsed["CVE-2026-0001"].fix_available)
+        self.assertEqual(parsed["CVE-2026-0001"].fixed_version, "3.0.2-r0")
+        self.assertFalse(parsed["CVE-2026-0002"].fix_available)
+        self.assertIsNone(parsed["CVE-2026-0002"].fixed_version)
+        self.assertFalse(parsed["CVE-2026-0003"].fix_available)
+        self.assertIsNone(parsed["CVE-2026-0003"].fixed_version)
+        self.assertTrue(parsed["CVE-2026-0004"].fix_available)
+        self.assertEqual(parsed["CVE-2026-0004"].fixed_version, "Fix available")
+
+        f_yes = VulnerabilityFinding(id="A", severity="HIGH", service_version="v1", fix_available=True)
+        f_no = VulnerabilityFinding(id="B", severity="LOW", service_version="v1", fix_available=False)
+        self.assertEqual(compute_fix_availability([f_yes], has_vulnerabilities=True), (1, 0, "all"))
+        self.assertEqual(compute_fix_availability([f_yes, f_no], has_vulnerabilities=True), (1, 1, "partial"))
+        self.assertEqual(compute_fix_availability([f_no], has_vulnerabilities=True), (0, 1, "none"))
+        self.assertEqual(compute_fix_availability([], has_vulnerabilities=False), (0, 0, None))
+        self.assertEqual(compute_fix_availability([], has_vulnerabilities=None), (None, None, None))
+
+    def test_fast_discovery_defers_scans_and_batch_endpoint_resolves_them(self):
+        img_tag = "us-central1-docker.pkg.dev/demo-proj/apps/api:latest"
+        img_digest = "us-central1-docker.pkg.dev/demo-proj/apps/api@sha256:abcd1234"
+        rev_path = "projects/demo-proj/locations/us-central1/services/api/revisions/api-00002"
+
+        run_client = _FakeRunClient(
+            by_parent={
+                "projects/demo-proj/locations/-": [
+                    SimpleNamespace(
+                        name="projects/demo-proj/locations/us-central1/services/api",
+                        uri="https://api.run.app",
+                        update_time=datetime(2026, 12, 20, 10, 0, 0, tzinfo=timezone.utc),
+                        last_modifier="dev@example.com",
+                        latest_ready_revision=rev_path,
+                        traffic_statuses=[],
+                        template=SimpleNamespace(containers=[SimpleNamespace(image=img_tag)]),
+                    )
+                ]
+            }
+        )
+        run_revisions_client = _FakeRunRevisionsClient(
+            by_name={rev_path: SimpleNamespace(containers=[SimpleNamespace(image=img_digest)])}
+        )
+        ae_services_client = _FakeAppEngineServicesClient(
+            services=[
+                SimpleNamespace(
+                    id="web",
+                    name="apps/demo-proj/services/web",
+                    split=SimpleNamespace(allocations={"v-old": 1.0}),
+                )
+            ]
+        )
+        ae_versions_client = _FakeAppEngineVersionsClient(
+            by_name={
+                "apps/demo-proj/services/web/versions/v-old": SimpleNamespace(
+                    id="v-old",
+                    runtime="python39",
+                    created_by="ae-deployer@example.com",
+                    create_time=datetime(2025, 2, 1, 0, 0, 0, tzinfo=timezone.utc),
+                )
+            }
+        )
+        vuln_calls: list[str] = []
+
+        def fake_vuln_fetcher(reg_proj: str, resource_url: str) -> list[dict]:
+            vuln_calls.append(resource_url)
+            if resource_url == f"https://{img_digest}":
+                return [
+                    {
+                        "noteName": "projects/goog-vulnz/notes/CVE-2026-9999",
+                        "vulnerability": {
+                            "effectiveSeverity": "HIGH",
+                            "packageIssue": [
+                                {
+                                    "affectedPackage": "openssl",
+                                    "affectedVersion": {"fullName": "3.0.1"},
+                                    "fixedVersion": {"fullName": "3.0.2"},
+                                    "fixAvailable": True,
+                                }
+                            ],
+                        },
+                    }
+                ]
+            return []
+
+        analyzer = GCPLogAccessAnalyzer(
+            config=AppConfig(project_id="demo-proj"),
+            run_client=run_client,
+            run_revisions_client=run_revisions_client,
+            appengine_services_client=ae_services_client,
+            appengine_apps_client=_FakeAppEngineAppsClient(),
+            appengine_versions_client=ae_versions_client,
+            logging_client=_FakeLoggingClient(entries_by_service={}),
+            vulnerability_fetcher=fake_vuln_fetcher,
+            logging_min_interval_seconds=0.0,
+            now_fn=lambda: datetime(2026, 12, 24, 12, 0, 0, tzinfo=timezone.utc),
+            sleep_fn=lambda _: None,
+        )
+
+        # Fast discovery skips get_revision, get_version, and Container Analysis.
+        fast_payload = analyzer.discover_services(project_id="demo-proj", fast=True)
+        self.assertEqual(run_revisions_client.calls, [])
+        self.assertEqual(ae_versions_client.calls, [])
+        self.assertEqual(vuln_calls, [])
+
+        fast_by_name = {s["service_name"]: s for s in fast_payload["services"]}
+        self.assertEqual(fast_by_name["api"]["vulnerability_scan_status"], "pending")
+        self.assertEqual(fast_by_name["api"]["pending_revisions"], [rev_path])
+        self.assertEqual(fast_by_name["api"]["template_images"], [img_tag])
+        self.assertEqual(fast_by_name["web"]["vulnerability_scan_status"], "pending")
+        self.assertEqual(fast_by_name["web"]["active_versions"], ["v-old"])
+        self.assertIsNone(fast_by_name["web"]["deployed_by"])
+
+        # Batch check resolves Cloud Run revisions + CVEs + fix availability.
+        cr_batch = analyzer.check_services_vulnerabilities_batch(
+            project_id="demo-proj",
+            platform=Platform.CLOUD_RUN,
+            services=[
+                DiscoveredService(
+                    platform=Platform.CLOUD_RUN,
+                    service_name="api",
+                    location="us-central1",
+                    pending_revisions=tuple(fast_by_name["api"]["pending_revisions"]),
+                    template_images=tuple(fast_by_name["api"]["template_images"]),
+                )
+            ],
+        )
+        self.assertEqual(run_revisions_client.calls, [rev_path])
+        self.assertEqual(vuln_calls, [f"https://{img_digest}"])
+        cr_svc = cr_batch["services"][0]
+        self.assertTrue(cr_svc["has_vulnerabilities"])
+        self.assertEqual(cr_svc["fix_availability"], "all")
+        self.assertEqual(cr_svc["fixable_vulnerability_count"], 1)
+        self.assertEqual(cr_svc["unfixable_vulnerability_count"], 0)
+        self.assertTrue(cr_svc["vulnerabilities"][0]["fix_available"])
+
+        # Batch check resolves App Engine deployed_by + EOS runtime fix availability.
+        ae_batch = analyzer.check_services_vulnerabilities_batch(
+            project_id="demo-proj",
+            platform=Platform.APP_ENGINE,
+            services=[
+                DiscoveredService(
+                    platform=Platform.APP_ENGINE,
+                    service_name="web",
+                    location="us-central",
+                    active_versions=tuple(fast_by_name["web"]["active_versions"]),
+                )
+            ],
+        )
+        self.assertEqual(ae_versions_client.calls, ["apps/demo-proj/services/web/versions/v-old"])
+        ae_svc = ae_batch["services"][0]
+        self.assertEqual(ae_svc["deployed_by"], "ae-deployer@example.com")
+        self.assertTrue(ae_svc["has_vulnerabilities"])
+        self.assertEqual(ae_svc["fix_availability"], "all")
+        self.assertEqual(ae_svc["fixable_vulnerability_count"], 1)
 
     def test_external_registry_images_do_not_emit_unactionable_warnings(self):
         """External / Google-managed registry images should be marked external_image

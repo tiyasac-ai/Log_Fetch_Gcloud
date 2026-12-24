@@ -604,6 +604,69 @@
       word-break: break-word;
     }
 
+    .vuln-finding-badges {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .fix-cell {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 3px;
+      white-space: nowrap;
+    }
+
+    .fix-sub {
+      font-size: 11px;
+      color: var(--text-muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .drawer-filter-bar {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 8px 14px;
+      border-top: 1px solid var(--border);
+      border-bottom: 1px solid var(--border);
+      background: var(--surface-subtle);
+      flex-wrap: wrap;
+    }
+
+    .drawer-filter-btn {
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text-secondary);
+      border-radius: 999px;
+      padding: 3px 10px;
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.12s, color 0.12s, border-color 0.12s;
+    }
+
+    .drawer-filter-btn:hover {
+      border-color: var(--primary);
+      color: var(--primary);
+    }
+
+    .drawer-filter-btn.active {
+      background: var(--primary-soft);
+      border-color: var(--primary);
+      color: var(--primary);
+    }
+
+    .drawer-trunc-note {
+      padding: 6px 14px;
+      font-size: 11px;
+      color: var(--text-muted);
+      background: var(--surface-subtle);
+      border-bottom: 1px solid var(--border);
+    }
+
     tbody tr {
       border-bottom: 1px solid var(--border);
       cursor: pointer;
@@ -959,12 +1022,17 @@
         <div id="kpiVulnerable" class="kpi-value" style="color: var(--err-text);">0</div>
         <div id="kpiTotalVulnsHint" class="kpi-hint">0 total findings</div>
       </div>
+      <div class="kpi-card" data-kpi="has_fix" title="Filter to vulnerable services with fixes available">
+        <div class="kpi-label">Fixes Available</div>
+        <div id="kpiFixable" class="kpi-value" style="color: var(--ok-text);">0</div>
+        <div id="kpiNoFixHint" class="kpi-hint">0 fixable findings</div>
+      </div>
     </section>
 
     <section class="controls-card" aria-label="Filters">
       <div class="field grow">
         <label for="searchInput">Search Services</label>
-        <input id="searchInput" type="search" placeholder="Filter by service, deployer, version, CVE, or region..." />
+        <input id="searchInput" type="search" placeholder="Filter by service, deployer, version, CVE, or fix status..." />
       </div>
       <div class="field">
         <label for="projectInput">GCP Project ID</label>
@@ -994,6 +1062,16 @@
           <option value="vulnerable">Has Vulnerabilities</option>
           <option value="clean">Clean (0 Vulns)</option>
           <option value="unknown">Not Scanned / N/A</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="fixSelect">Fix Availability</label>
+        <select id="fixSelect">
+          <option value="all">All Services</option>
+          <option value="has_fix">Has Fix (All or Partial)</option>
+          <option value="all_fixed">Fix Available (All)</option>
+          <option value="partial">Partial Fix</option>
+          <option value="none">No Fix Available</option>
         </select>
       </div>
       <div class="field">
@@ -1105,6 +1183,12 @@
                   <span class="sort-icons" aria-hidden="true"><span class="sort-up">▲</span><span class="sort-down">▼</span></span>
                 </button>
               </th>
+              <th class="sortable" data-sort-col="fix_availability" aria-sort="none">
+                <button class="th-sort-btn" type="button">
+                  <span>Fix Status</span>
+                  <span class="sort-icons" aria-hidden="true"><span class="sort-up">▲</span><span class="sort-down">▼</span></span>
+                </button>
+              </th>
               <th class="sortable" data-sort-col="vulnerable_versions" aria-sort="none">
                 <button class="th-sort-btn" type="button">
                   <span>Vulnerable Versions</span>
@@ -1160,6 +1244,9 @@
       timerId: null,
       startedAt: 0,
       openDrawerKey: null,
+      drawerFixFilter: "all",
+      renderScheduled: false,
+      discoveringPlatforms: 0,
       sortColumn: "last_access_timestamp",
       sortDir: "desc",
     };
@@ -1176,11 +1263,14 @@
       kpiIdle: document.getElementById("kpiIdle"),
       kpiVulnerable: document.getElementById("kpiVulnerable"),
       kpiTotalVulnsHint: document.getElementById("kpiTotalVulnsHint"),
+      kpiFixable: document.getElementById("kpiFixable"),
+      kpiNoFixHint: document.getElementById("kpiNoFixHint"),
       searchInput: document.getElementById("searchInput"),
       projectInput: document.getElementById("projectInput"),
       platformSelect: document.getElementById("platformSelect"),
       statusSelect: document.getElementById("statusSelect"),
       vulnSelect: document.getElementById("vulnSelect"),
+      fixSelect: document.getElementById("fixSelect"),
       lookbackSelect: document.getElementById("lookbackSelect"),
       logScopeSelect: document.getElementById("logScopeSelect"),
       sortSelect: document.getElementById("sortSelect"),
@@ -1323,6 +1413,15 @@
       el.warnBanner.classList.add("show");
     }
 
+    function scheduleRender() {
+      if (state.renderScheduled) return;
+      state.renderScheduled = true;
+      requestAnimationFrame(() => {
+        state.renderScheduled = false;
+        renderTable();
+      });
+    }
+
     function updateKpisAndProgress() {
       const all = Array.from(state.servicesMap.values());
       const total = all.length;
@@ -1330,21 +1429,34 @@
       let ae = 0;
       let active = 0;
       let idle = 0;
-      let checked = 0;
+      let logsChecked = 0;
+      let vulnsChecked = 0;
       let vulnerableSvcs = 0;
       let totalVulns = 0;
+      let servicesWithFix = 0;
+      let servicesWithoutFix = 0;
+      let totalFixableFindings = 0;
 
       for (const s of all) {
         if (s.platform === "cloud_run") cr++;
         else ae++;
         if (s.status === "checked") {
-          checked++;
+          logsChecked++;
           if (s.last_access_date) active++;
           else idle++;
+        }
+        if (s.vulnerability_scan_status !== "pending") {
+          vulnsChecked++;
         }
         if (s.has_vulnerabilities === true) {
           vulnerableSvcs++;
           totalVulns += Number(s.vulnerability_count || 0);
+          totalFixableFindings += Number(s.fixable_vulnerability_count || 0);
+          if (s.fix_availability === "all" || s.fix_availability === "partial") {
+            servicesWithFix++;
+          } else if (s.fix_availability === "none") {
+            servicesWithoutFix++;
+          }
         }
       }
 
@@ -1356,25 +1468,63 @@
       el.kpiVulnerable.textContent = vulnerableSvcs;
       el.kpiTotalVulnsHint.textContent =
         totalVulns === 1 ? "1 total finding" : `${totalVulns} total findings`;
+      el.kpiFixable.textContent = servicesWithFix;
+      if (servicesWithoutFix > 0) {
+        el.kpiNoFixHint.textContent = `${servicesWithoutFix} with no fix`;
+      } else {
+        el.kpiNoFixHint.textContent =
+          totalFixableFindings === 1 ? "1 fixable finding" : `${totalFixableFindings} fixable findings`;
+      }
 
       if (total > 0) {
-        el.streamCounts.textContent = `${checked} / ${total} checked`;
-        const pct = Math.max(5, Math.round((checked / total) * 100));
+        el.streamCounts.textContent = `Logs ${logsChecked}/${total} · Vulns ${vulnsChecked}/${total}`;
+        const pct = Math.max(5, Math.min(100, Math.round(((logsChecked + vulnsChecked) / (total * 2)) * 100)));
         el.progressFill.classList.remove("indeterminate");
         el.progressFill.style.width = `${pct}%`;
       } else {
         el.streamCounts.textContent = "Discovering...";
         el.progressFill.classList.add("indeterminate");
       }
+
+      if (state.streaming) {
+        if (state.discoveringPlatforms > 0) {
+          el.streamMsg.textContent =
+            total > 0
+              ? `Discovered ${total} services so far — finishing discovery & scanning...`
+              : "Discovering Cloud Run & App Engine services...";
+        } else if (vulnsChecked < total && logsChecked < total) {
+          el.streamMsg.textContent = `Scanning vulnerabilities (${vulnsChecked}/${total}) & pulling logs (${logsChecked}/${total})...`;
+        } else if (vulnsChecked < total) {
+          el.streamMsg.textContent = `Scanning vulnerabilities & fix availability (${vulnsChecked}/${total})...`;
+        } else if (logsChecked < total) {
+          el.streamMsg.textContent = `Pulling latest access logs (${logsChecked}/${total})...`;
+        } else {
+          el.streamMsg.textContent = `Finished checking ${total} services`;
+        }
+      }
     }
 
     function formatHasVulnsLabel(svc) {
       if (svc.has_vulnerabilities === true) return "Yes";
       if (svc.has_vulnerabilities === false) return "No";
+      if (svc.vulnerability_scan_status === "pending") return "Scanning";
       if (svc.vulnerability_scan_status === "external_image") return "External Image";
       if (svc.vulnerability_scan_status === "unavailable") return "Unavailable";
       if (svc.vulnerability_scan_status === "unscanned") return "Unscanned";
       return "";
+    }
+
+    function formatFixAvailabilityLabel(svc) {
+      if (svc.fix_availability === "all") return "Fix Available";
+      if (svc.fix_availability === "partial") return "Partial Fix";
+      if (svc.fix_availability === "none") return "No Fix";
+      return "";
+    }
+
+    function isFindingFixable(finding) {
+      if (!finding) return false;
+      if (finding.fix_available === true) return true;
+      return Boolean(finding.fixed_version && String(finding.fixed_version).trim());
     }
 
     function sevPillClass(sev) {
@@ -1476,6 +1626,25 @@
           }
         } else if (col === "vulnerability_count") {
           cmp = compareNullableNumbers(a.vulnerability_count, b.vulnerability_count, dir);
+        } else if (col === "fix_availability") {
+          const fixRank = (s) => {
+            if (s.fix_availability === "all") return 3;
+            if (s.fix_availability === "partial") return 2;
+            if (s.fix_availability === "none") return 1;
+            return 0;
+          };
+          const ra = fixRank(a);
+          const rb = fixRank(b);
+          if (ra === 0 && rb === 0) cmp = 0;
+          else if (ra === 0) cmp = 1;
+          else if (rb === 0) cmp = -1;
+          else cmp = dir === "desc" ? rb - ra : ra - rb;
+          if (cmp === 0) {
+            cmp = compareNullableNumbers(a.fixable_vulnerability_count, b.fixable_vulnerability_count, dir);
+          }
+          if (cmp === 0) {
+            cmp = compareNullableNumbers(a.vulnerability_count, b.vulnerability_count, dir);
+          }
         } else if (col === "vulnerable_versions") {
           const va = (a.vulnerable_versions || []).join("; ");
           const vb = (b.vulnerable_versions || []).join("; ");
@@ -1526,6 +1695,7 @@
       const platformFilter = el.platformSelect.value;
       const statusFilter = el.statusSelect.value;
       const vulnFilter = el.vulnSelect.value;
+      const fixFilter = el.fixSelect.value;
 
       const matched = [];
       for (const svc of state.servicesMap.values()) {
@@ -1536,10 +1706,15 @@
         if (vulnFilter === "vulnerable" && svc.has_vulnerabilities !== true) continue;
         if (vulnFilter === "clean" && svc.has_vulnerabilities !== false) continue;
         if (vulnFilter === "unknown" && svc.has_vulnerabilities !== null && svc.has_vulnerabilities !== undefined) continue;
+        if (fixFilter === "has_fix" && svc.fix_availability !== "all" && svc.fix_availability !== "partial") continue;
+        if (fixFilter === "all_fixed" && svc.fix_availability !== "all") continue;
+        if (fixFilter === "partial" && svc.fix_availability !== "partial") continue;
+        if (fixFilter === "none" && svc.fix_availability !== "none") continue;
         if (search) {
           const versionsStr = (svc.vulnerable_versions || []).join(" ");
           const cvesStr = (svc.vulnerabilities || []).map((v) => `${v.id} ${v.package || ""}`).join(" ");
-          const hay = `${svc.service_name} ${svc.deployed_by || ""} ${svc.location || ""} ${svc.url || ""} ${svc.platform} ${versionsStr} ${cvesStr}`.toLowerCase();
+          const fixLabel = formatFixAvailabilityLabel(svc);
+          const hay = `${svc.service_name} ${svc.deployed_by || ""} ${svc.location || ""} ${svc.url || ""} ${svc.platform} ${versionsStr} ${cvesStr} ${fixLabel}`.toLowerCase();
           if (!hay.includes(search)) continue;
         }
         matched.push(svc);
@@ -1621,7 +1796,9 @@
           }
 
           let hasVulnHtml;
-          if (svc.has_vulnerabilities === true) {
+          if (svc.vulnerability_scan_status === "pending") {
+            hasVulnHtml = `<span class="badge badge-pending"><span class="mini-spin"></span> Scanning...</span>`;
+          } else if (svc.has_vulnerabilities === true) {
             hasVulnHtml = `<span class="badge badge-err">Yes</span>`;
           } else if (svc.has_vulnerabilities === false) {
             hasVulnHtml = `<span class="badge badge-ok">No</span>`;
@@ -1663,6 +1840,35 @@
             vulnCountHtml = `<span class="vuln-count-num muted">—</span>`;
           }
 
+          let fixStatusHtml;
+          if (svc.vulnerability_scan_status === "pending") {
+            fixStatusHtml = `<span class="badge badge-pending"><span class="mini-spin"></span> Scanning...</span>`;
+          } else if (svc.has_vulnerabilities === true) {
+            const fixableCount = Number(svc.fixable_vulnerability_count ?? 0);
+            const unfixableCount = Number(svc.unfixable_vulnerability_count ?? 0);
+            const totalVulnCount = Number(svc.vulnerability_count ?? (fixableCount + unfixableCount));
+            if (svc.fix_availability === "all") {
+              fixStatusHtml = `<div class="fix-cell">
+                <span class="badge badge-ok">Fix Available</span>
+                <span class="fix-sub">${escapeHtml(fixableCount)}/${escapeHtml(totalVulnCount)} fixable</span>
+              </div>`;
+            } else if (svc.fix_availability === "partial") {
+              fixStatusHtml = `<div class="fix-cell">
+                <span class="badge badge-warn">Partial Fix</span>
+                <span class="fix-sub">${escapeHtml(fixableCount)} fix · ${escapeHtml(unfixableCount)} no fix</span>
+              </div>`;
+            } else if (svc.fix_availability === "none") {
+              fixStatusHtml = `<div class="fix-cell">
+                <span class="badge badge-err">No Fix</span>
+                <span class="fix-sub">0/${escapeHtml(totalVulnCount)} fixable</span>
+              </div>`;
+            } else {
+              fixStatusHtml = `<span style="color: var(--text-muted); font-size: 12px;">—</span>`;
+            }
+          } else {
+            fixStatusHtml = `<span style="color: var(--text-muted); font-size: 12px;">—</span>`;
+          }
+
           const vulnVersions = Array.isArray(svc.vulnerable_versions) ? svc.vulnerable_versions : [];
           const vulnVersionsHtml = vulnVersions.length
             ? `<div class="ver-chips">${vulnVersions
@@ -1685,6 +1891,7 @@
               <td><span class="mono" style="display: inline-block; max-width: 210px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="${escapeHtml(svc.deployed_by || "")}">${escapeHtml(svc.deployed_by || "—")}</span></td>
               <td>${hasVulnHtml}</td>
               <td>${vulnCountHtml}</td>
+              <td>${fixStatusHtml}</td>
               <td>${vulnVersionsHtml}</td>
               <td>${dateHtml}</td>
               <td>${reqHtml}</td>
@@ -1708,12 +1915,16 @@
       });
 
       if (state.openDrawerKey && state.servicesMap.has(state.openDrawerKey)) {
-        openDrawer(state.servicesMap.get(state.openDrawerKey));
+        openDrawer(state.servicesMap.get(state.openDrawerKey), true);
       }
     }
 
-    function openDrawer(svc) {
-      state.openDrawerKey = serviceKey(svc);
+    function openDrawer(svc, preserveFilter = false) {
+      const key = serviceKey(svc);
+      if (!preserveFilter || state.openDrawerKey !== key) {
+        state.drawerFixFilter = "all";
+      }
+      state.openDrawerKey = key;
       const liveHref = safeHref(svc.url);
       const consoleUrl = buildConsoleUrl(state.projectId, svc);
       const logsUrl = buildLogsExplorerUrl(state.projectId, svc);
@@ -1739,6 +1950,33 @@
         .map(([sev, count]) => `<span class="sev-pill ${sevPillClass(sev)}">${escapeHtml(sev)}: ${escapeHtml(count)}</span>`)
         .join(" ");
 
+      let drawerFixSummary = "—";
+      if (svc.vulnerability_scan_status === "pending") {
+        drawerFixSummary = "Scanning...";
+      } else if (svc.has_vulnerabilities === true) {
+        const fCnt = Number(svc.fixable_vulnerability_count ?? 0);
+        const uCnt = Number(svc.unfixable_vulnerability_count ?? 0);
+        const tCnt = Number(svc.vulnerability_count ?? (fCnt + uCnt));
+        if (svc.fix_availability === "all") drawerFixSummary = `Fix Available (${fCnt}/${tCnt})`;
+        else if (svc.fix_availability === "partial") drawerFixSummary = `Partial Fix (${fCnt} fixable, ${uCnt} no fix)`;
+        else if (svc.fix_availability === "none") drawerFixSummary = `No Fix (0/${tCnt})`;
+      }
+
+      const fixableFindingsCount = vulnFindings.filter(isFindingFixable).length;
+      const unfixableFindingsCount = vulnFindings.length - fixableFindingsCount;
+      const visibleFindings = vulnFindings.filter((f) => {
+        if (state.drawerFixFilter === "fixable") return isFindingFixable(f);
+        if (state.drawerFixFilter === "unfixable") return !isFindingFixable(f);
+        return true;
+      });
+      const isTruncated = Number(svc.vulnerability_count || 0) > vulnFindings.length;
+      const scanStatusText =
+        svc.vulnerability_scan_status === "pending"
+          ? "Scanning..."
+          : svc.vulnerability_scan_status === "external_image"
+            ? "External Image (managed/public registry)"
+            : (svc.vulnerability_scan_status || "—");
+
       el.drawerBody.innerHTML = `
         <div class="drawer-links">
           ${liveHref ? `<a class="btn btn-primary" href="${escapeHtml(liveHref)}" target="_blank" rel="noopener noreferrer">Open Service URL ↗</a>` : ""}
@@ -1758,12 +1996,16 @@
               <span class="detail-val">${svc.vulnerability_count != null ? escapeHtml(svc.vulnerability_count) : "—"}</span>
             </li>
             <li class="detail-row">
+              <span class="detail-key">Fix Availability</span>
+              <span class="detail-val">${escapeHtml(drawerFixSummary)}</span>
+            </li>
+            <li class="detail-row">
               <span class="detail-key">Vulnerable Versions</span>
               <span class="detail-val mono">${escapeHtml(vulnVersions.length ? vulnVersions.join("; ") : "—")}</span>
             </li>
             <li class="detail-row">
               <span class="detail-key">Scan Status</span>
-              <span class="detail-val">${escapeHtml(svc.vulnerability_scan_status === "external_image" ? "External Image (managed/public registry)" : (svc.vulnerability_scan_status || "—"))}</span>
+              <span class="detail-val">${escapeHtml(scanStatusText)}</span>
             </li>
             ${
               sevSummary
@@ -1776,23 +2018,44 @@
           </ul>
           ${
             vulnFindings.length
-              ? `<div class="vuln-findings-list">
-                   ${vulnFindings
-                     .map(
-                       (f) => `<div class="vuln-finding-row">
-                         <div class="vuln-finding-top">
-                           <span class="mono" style="font-weight: 700;">${escapeHtml(f.id)}</span>
-                           <span class="sev-pill ${sevPillClass(f.severity)}">${escapeHtml(f.severity)}${f.cvss_score != null ? ` · ${escapeHtml(f.cvss_score.toFixed(1))}` : ""}</span>
-                         </div>
-                         <div class="vuln-finding-meta">
-                           Version: <span class="mono">${escapeHtml(f.service_version)}</span>
-                           ${f.package ? ` · Package: <span class="mono">${escapeHtml(f.package)}</span>` : ""}
-                           ${f.affected_version ? ` (${escapeHtml(f.affected_version)})` : ""}
-                           ${f.fixed_version ? ` → Fix: <span class="mono">${escapeHtml(f.fixed_version)}</span>` : ""}
-                         </div>
-                       </div>`
-                     )
-                     .join("")}
+              ? `<div class="drawer-filter-bar" role="group" aria-label="Filter vulnerabilities by fix availability">
+                   <button type="button" class="drawer-filter-btn ${state.drawerFixFilter === "all" ? "active" : ""}" data-fix-filter="all" aria-pressed="${state.drawerFixFilter === "all"}">All (${vulnFindings.length})</button>
+                   <button type="button" class="drawer-filter-btn ${state.drawerFixFilter === "fixable" ? "active" : ""}" data-fix-filter="fixable" aria-pressed="${state.drawerFixFilter === "fixable"}">Fix Available (${fixableFindingsCount})</button>
+                   <button type="button" class="drawer-filter-btn ${state.drawerFixFilter === "unfixable" ? "active" : ""}" data-fix-filter="unfixable" aria-pressed="${state.drawerFixFilter === "unfixable"}">No Fix (${unfixableFindingsCount})</button>
+                 </div>
+                 ${
+                   isTruncated
+                     ? `<div class="drawer-trunc-note">Showing top ${escapeHtml(vulnFindings.length)} of ${escapeHtml(svc.vulnerability_count)} findings (summary counts reflect all findings).</div>`
+                     : ""
+                 }
+                 <div class="vuln-findings-list">
+                   ${
+                     visibleFindings.length
+                       ? visibleFindings
+                           .map((f) => {
+                             const fixable = isFindingFixable(f);
+                             const fixBadge = fixable
+                               ? `<span class="badge badge-ok">Fix Available</span>`
+                               : `<span class="badge badge-idle">No Fix</span>`;
+                             return `<div class="vuln-finding-row">
+                               <div class="vuln-finding-top">
+                                 <span class="mono" style="font-weight: 700;">${escapeHtml(f.id)}</span>
+                                 <span class="vuln-finding-badges">
+                                   ${fixBadge}
+                                   <span class="sev-pill ${sevPillClass(f.severity)}">${escapeHtml(f.severity)}${f.cvss_score != null ? ` · ${escapeHtml(Number(f.cvss_score).toFixed(1))}` : ""}</span>
+                                 </span>
+                               </div>
+                               <div class="vuln-finding-meta">
+                                 Version: <span class="mono">${escapeHtml(f.service_version)}</span>
+                                 ${f.package ? ` · Package: <span class="mono">${escapeHtml(f.package)}</span>` : ""}
+                                 ${f.affected_version ? ` (${escapeHtml(f.affected_version)})` : ""}
+                                 ${f.fixed_version ? ` → Fix: <span class="mono">${escapeHtml(f.fixed_version)}</span>` : ""}
+                               </div>
+                             </div>`;
+                           })
+                           .join("")
+                       : `<div class="vuln-finding-row" style="color: var(--text-muted); text-align: center;">No findings match this fix filter.</div>`
+                   }
                  </div>`
               : ""
           }
@@ -1869,12 +2132,21 @@
         }
       `;
 
+      el.drawerBody.querySelectorAll(".drawer-filter-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.drawerFixFilter = btn.dataset.fixFilter || "all";
+          const currentSvc = state.servicesMap.get(key) || svc;
+          openDrawer(currentSvc, true);
+        });
+      });
+
       el.drawerBackdrop.classList.add("open");
       el.drawerBackdrop.setAttribute("aria-hidden", "false");
     }
 
     function closeDrawer() {
       state.openDrawerKey = null;
+      state.drawerFixFilter = "all";
       el.drawerBackdrop.classList.remove("open");
       el.drawerBackdrop.setAttribute("aria-hidden", "true");
     }
@@ -1883,12 +2155,15 @@
       const p = el.platformSelect.value;
       const s = el.statusSelect.value;
       const v = el.vulnSelect.value;
-      let activeKey = "all";
-      if (v === "vulnerable" && p === "all" && s === "all") activeKey = "vulnerable";
-      else if (p === "cloud_run" && s === "all" && v === "all") activeKey = "cloud_run";
-      else if (p === "app_engine" && s === "all" && v === "all") activeKey = "app_engine";
-      else if (p === "all" && s === "active" && v === "all") activeKey = "active";
-      else if (p === "all" && s === "idle" && v === "all") activeKey = "idle";
+      const f = el.fixSelect.value;
+      let activeKey = "";
+      if (p === "all" && s === "all" && v === "all" && f === "all") activeKey = "all";
+      else if (f === "has_fix" && p === "all" && s === "all" && v === "all") activeKey = "has_fix";
+      else if (v === "vulnerable" && p === "all" && s === "all" && f === "all") activeKey = "vulnerable";
+      else if (p === "cloud_run" && s === "all" && v === "all" && f === "all") activeKey = "cloud_run";
+      else if (p === "app_engine" && s === "all" && v === "all" && f === "all") activeKey = "app_engine";
+      else if (p === "all" && s === "active" && v === "all" && f === "all") activeKey = "active";
+      else if (p === "all" && s === "idle" && v === "all" && f === "all") activeKey = "idle";
 
       document.querySelectorAll(".kpi-card").forEach((card) => {
         card.classList.toggle("active", card.dataset.kpi === activeKey);
@@ -1901,6 +2176,7 @@
         state.abortController = null;
       }
       state.streaming = false;
+      state.discoveringPlatforms = 0;
       clearInterval(state.timerId);
       el.stopBtn.style.display = "none";
       el.refreshBtn.disabled = false;
@@ -1920,6 +2196,26 @@
     }
 
     function toCheckLogInput(svc) {
+      const latest = state.servicesMap.get(serviceKey(svc)) || svc;
+      return {
+        platform: latest.platform,
+        service_name: latest.service_name,
+        location: latest.location || null,
+        url: latest.url || null,
+        last_deployed_at: latest.last_deployed_at || null,
+        deployed_by: latest.deployed_by || null,
+        has_vulnerabilities: latest.has_vulnerabilities ?? null,
+        vulnerability_count: latest.vulnerability_count ?? null,
+        fixable_vulnerability_count: latest.fixable_vulnerability_count ?? null,
+        unfixable_vulnerability_count: latest.unfixable_vulnerability_count ?? null,
+        fix_availability: latest.fix_availability || null,
+        vulnerable_versions: Array.isArray(latest.vulnerable_versions) ? latest.vulnerable_versions : [],
+        vulnerability_severity_counts: latest.vulnerability_severity_counts || {},
+        vulnerability_scan_status: latest.vulnerability_scan_status || null,
+      };
+    }
+
+    function toCheckVulnInput(svc) {
       return {
         platform: svc.platform,
         service_name: svc.service_name,
@@ -1927,11 +2223,43 @@
         url: svc.url || null,
         last_deployed_at: svc.last_deployed_at || null,
         deployed_by: svc.deployed_by || null,
-        has_vulnerabilities: svc.has_vulnerabilities ?? null,
-        vulnerability_count: svc.vulnerability_count ?? null,
-        vulnerable_versions: Array.isArray(svc.vulnerable_versions) ? svc.vulnerable_versions : [],
-        vulnerability_severity_counts: svc.vulnerability_severity_counts || {},
-        vulnerability_scan_status: svc.vulnerability_scan_status || null,
+        pending_revisions: Array.isArray(svc.pending_revisions) ? svc.pending_revisions : [],
+        template_images: Array.isArray(svc.template_images) ? svc.template_images : [],
+        active_versions: Array.isArray(svc.active_versions) ? svc.active_versions : [],
+      };
+    }
+
+    function mergeVulnUpdate(existing, incoming) {
+      if (!existing) return incoming;
+      return {
+        ...existing,
+        deployed_by: incoming.deployed_by ?? existing.deployed_by,
+        last_deployed_at: incoming.last_deployed_at ?? existing.last_deployed_at,
+        has_vulnerabilities: incoming.has_vulnerabilities,
+        vulnerability_count: incoming.vulnerability_count,
+        fixable_vulnerability_count: incoming.fixable_vulnerability_count,
+        unfixable_vulnerability_count: incoming.unfixable_vulnerability_count,
+        fix_availability: incoming.fix_availability,
+        vulnerable_versions: Array.isArray(incoming.vulnerable_versions) ? incoming.vulnerable_versions : [],
+        vulnerability_severity_counts: incoming.vulnerability_severity_counts || {},
+        vulnerability_scan_status: incoming.vulnerability_scan_status,
+        vulnerabilities: Array.isArray(incoming.vulnerabilities) ? incoming.vulnerabilities : [],
+        pending_revisions: undefined,
+        template_images: undefined,
+        active_versions: undefined,
+      };
+    }
+
+    function mergeLogUpdate(existing, incoming) {
+      if (!existing) return incoming;
+      return {
+        ...existing,
+        last_access_date: incoming.last_access_date,
+        last_access_timestamp: incoming.last_access_timestamp,
+        days_since_last_access: incoming.days_since_last_access,
+        latest_log: incoming.latest_log,
+        log_fetch_error: incoming.log_fetch_error,
+        status: incoming.status || "checked",
       };
     }
 
@@ -1970,7 +2298,8 @@
       throw lastErr || new Error("Failed to fetch batch logs from server.");
     }
 
-    async function startStream() {
+    async function startStream(forceRefresh = false) {
+      const shouldForceRefresh = forceRefresh === true;
       stopStream();
       const currentRunId = ++state.runId;
       const controller = new AbortController();
@@ -1986,7 +2315,13 @@
       renderWarnings();
       updateCsvLink();
 
+      const platformSpecs = [
+        { platform: "app_engine", label: "App Engine" },
+        { platform: "cloud_run", label: "Cloud Run" },
+      ];
+
       state.streaming = true;
+      state.discoveringPlatforms = platformSpecs.length;
       state.startedAt = Date.now();
       el.refreshBtn.disabled = true;
       el.stopBtn.style.display = "inline-flex";
@@ -2001,132 +2336,196 @@
         el.streamElapsed.textContent = `${secs}s elapsed`;
       }, 1000);
 
-      try {
-        const discoverParams = buildQueryParams(false);
-        discoverParams.delete("sort_by");
-        const discoverUrl = `/api/v1/services/discover?${discoverParams.toString()}`;
-        const discResp = await fetch(discoverUrl, { signal: controller.signal });
-        if (!discResp.ok) {
-          let detail = `Failed to discover services (HTTP ${discResp.status})`;
-          try {
-            const errJson = await discResp.json();
-            if (errJson && errJson.detail) detail = errJson.detail;
-          } catch (_) {}
-          throw new Error(detail);
-        }
-
-        const discData = await discResp.json();
-        if (currentRunId !== state.runId) return;
-
-        state.projectId = discData.project_id;
-        state.lookbackDays = discData.lookback_days;
-        state.logScope = discData.log_scope;
-        state.generatedAt = discData.generated_at;
-        el.activeProjectPill.textContent = `project: ${discData.project_id}`;
-        if (!el.projectInput.value.trim()) {
-          el.projectInput.value = discData.project_id;
-        }
-        updateCsvLink();
-
-        for (const w of discData.warnings || []) {
-          if (w && !state.warnings.includes(w)) state.warnings.push(w);
-        }
-        renderWarnings();
-
-        const discoveredServices = discData.services || [];
-        for (const svc of discoveredServices) {
-          const key = serviceKey(svc);
-          if (!state.servicesMap.has(key)) {
-            state.servicesMap.set(key, svc);
+      const addWarnings = (items) => {
+        let changed = false;
+        for (const w of items || []) {
+          if (w && !state.warnings.includes(w)) {
+            state.warnings.push(w);
+            changed = true;
           }
         }
-        el.streamMsg.textContent = `Discovered ${state.servicesMap.size} services — pulling latest logs...`;
-        updateKpisAndProgress();
-        renderTable();
+        if (changed) renderWarnings();
+      };
 
-        if (discoveredServices.length === 0) {
-          stopStream();
-          return;
-        }
+      const flashKeys = (keys) => {
+        if (!keys.length) return;
+        setTimeout(() => {
+          keys.forEach((k) => state.recentlyUpdatedKeys.delete(k));
+        }, 1200);
+      };
 
-        const cloudRunQueue = chunkArray(
-          discoveredServices.filter((s) => s.platform === "cloud_run").map(toCheckLogInput),
-          40
-        );
-        const appEngineQueue = chunkArray(
-          discoveredServices.filter((s) => s.platform === "app_engine").map(toCheckLogInput),
-          40
-        );
+      const processVulnQueue = async (platform, label, discoveredServices) => {
+        const pendingVulnInputs = discoveredServices
+          .filter((s) => s.vulnerability_scan_status === "pending")
+          .map(toCheckVulnInput);
+        const batches = chunkArray(pendingVulnInputs, 25);
+        if (!batches.length) return;
 
-        const processPlatformQueue = async (platform, label, batches) => {
-          for (let idx = 0; idx < batches.length; idx++) {
-            let pending = batches[idx];
-            while (pending.length > 0) {
-              if (controller.signal.aborted || currentRunId !== state.runId) return;
-              el.streamMsg.textContent =
-                `Querying ${label} logs (batch ${idx + 1}/${batches.length}, ${pending.length} pending)...`;
-
-              const stepData = await postJsonWithRetry(
-                "/api/v1/services/check-logs",
+        let nextIdx = 0;
+        const workerCount = Math.min(2, batches.length);
+        const worker = async () => {
+          while (nextIdx < batches.length) {
+            const idx = nextIdx++;
+            const batch = batches[idx];
+            if (controller.signal.aborted || currentRunId !== state.runId) return;
+            try {
+              const vulnData = await postJsonWithRetry(
+                "/api/v1/services/check-vulnerabilities",
                 {
                   project_id: state.projectId,
                   platform,
-                  services: pending,
-                  lookback_days: state.lookbackDays,
-                  log_scope: state.logScope,
-                  include_latest_log: true,
-                  max_seconds: 10,
+                  services: batch,
+                  force_refresh: shouldForceRefresh,
                 },
                 controller.signal
               );
-
               if (controller.signal.aborted || currentRunId !== state.runId) return;
 
               const updatedKeys = [];
-              for (const svc of stepData.resolved || []) {
+              for (const svc of vulnData.services || []) {
                 const key = serviceKey(svc);
                 const existing = state.servicesMap.get(key);
-                // Preserve detailed CVE list collected during discovery while applying log updates.
-                const merged = existing
-                  ? {
-                      ...existing,
-                      ...svc,
-                      vulnerabilities:
-                        Array.isArray(svc.vulnerabilities) && svc.vulnerabilities.length > 0
-                          ? svc.vulnerabilities
-                          : existing.vulnerabilities || [],
-                    }
-                  : svc;
-                state.servicesMap.set(key, merged);
+                state.servicesMap.set(key, mergeVulnUpdate(existing, svc));
                 state.recentlyUpdatedKeys.add(key);
                 updatedKeys.push(key);
               }
-              for (const w of stepData.warnings || []) {
-                if (w && !state.warnings.includes(w)) state.warnings.push(w);
-              }
-              renderWarnings();
+              addWarnings(vulnData.warnings);
               updateKpisAndProgress();
-              renderTable();
-
-              if (updatedKeys.length > 0) {
-                setTimeout(() => {
-                  updatedKeys.forEach((k) => state.recentlyUpdatedKeys.delete(k));
-                }, 1200);
+              scheduleRender();
+              flashKeys(updatedKeys);
+            } catch (err) {
+              if (err && err.name === "AbortError") throw err;
+              if (currentRunId !== state.runId) return;
+              const detail = err && err.message ? err.message : "Unknown error";
+              addWarnings([`${label} vulnerability scan batch ${idx + 1}/${batches.length} failed: ${detail}`]);
+              for (const item of batch) {
+                const key = serviceKey(item);
+                const existing = state.servicesMap.get(key);
+                if (existing && existing.vulnerability_scan_status === "pending") {
+                  state.servicesMap.set(key, {
+                    ...existing,
+                    vulnerability_scan_status: "error",
+                  });
+                }
               }
-
-              if (stepData.done || !Array.isArray(stepData.remaining) || stepData.remaining.length === 0) {
-                pending = [];
-              } else {
-                pending = stepData.remaining.map(toCheckLogInput);
-              }
+              updateKpisAndProgress();
+              scheduleRender();
             }
           }
         };
 
-        await Promise.all([
-          processPlatformQueue("cloud_run", "Cloud Run", cloudRunQueue),
-          processPlatformQueue("app_engine", "App Engine", appEngineQueue),
-        ]);
+        await Promise.all(Array.from({ length: workerCount }, () => worker()));
+      };
+
+      const processLogQueue = async (platform, label, discoveredServices) => {
+        const batches = chunkArray(discoveredServices.map(toCheckLogInput), 40);
+        for (let idx = 0; idx < batches.length; idx++) {
+          let pending = batches[idx].map(toCheckLogInput);
+          while (pending.length > 0) {
+            if (controller.signal.aborted || currentRunId !== state.runId) return;
+            const stepData = await postJsonWithRetry(
+              "/api/v1/services/check-logs",
+              {
+                project_id: state.projectId,
+                platform,
+                services: pending,
+                lookback_days: state.lookbackDays,
+                log_scope: state.logScope,
+                include_latest_log: true,
+                max_seconds: 10,
+              },
+              controller.signal
+            );
+
+            if (controller.signal.aborted || currentRunId !== state.runId) return;
+
+            const updatedKeys = [];
+            for (const svc of stepData.resolved || []) {
+              const key = serviceKey(svc);
+              const existing = state.servicesMap.get(key);
+              state.servicesMap.set(key, mergeLogUpdate(existing, svc));
+              state.recentlyUpdatedKeys.add(key);
+              updatedKeys.push(key);
+            }
+            addWarnings(stepData.warnings);
+            updateKpisAndProgress();
+            scheduleRender();
+            flashKeys(updatedKeys);
+
+            if (stepData.done || !Array.isArray(stepData.remaining) || stepData.remaining.length === 0) {
+              pending = [];
+            } else {
+              pending = stepData.remaining.map(toCheckLogInput);
+            }
+          }
+        }
+      };
+
+      try {
+        const runPlatform = async ({ platform, label }) => {
+          const discoverParams = buildQueryParams(false);
+          discoverParams.delete("sort_by");
+          discoverParams.set("platforms", platform);
+          discoverParams.set("fast", "true");
+          const discoverUrl = `/api/v1/services/discover?${discoverParams.toString()}`;
+
+          let discData;
+          try {
+            const discResp = await fetch(discoverUrl, { signal: controller.signal });
+            if (!discResp.ok) {
+              let detail = `Failed to discover ${label} services (HTTP ${discResp.status})`;
+              try {
+                const errJson = await discResp.json();
+                if (errJson && errJson.detail) detail = errJson.detail;
+              } catch (_) {}
+              const err = new Error(detail);
+              err.status = discResp.status;
+              throw err;
+            }
+            discData = await discResp.json();
+          } finally {
+            if (currentRunId === state.runId) {
+              state.discoveringPlatforms = Math.max(0, state.discoveringPlatforms - 1);
+            }
+          }
+
+          if (controller.signal.aborted || currentRunId !== state.runId) return;
+
+          if (!state.projectId && discData.project_id) {
+            state.projectId = discData.project_id;
+          }
+          if (discData.project_id) {
+            state.projectId = discData.project_id;
+            el.activeProjectPill.textContent = `project: ${discData.project_id}`;
+            if (!el.projectInput.value.trim()) {
+              el.projectInput.value = discData.project_id;
+            }
+          }
+          state.lookbackDays = discData.lookback_days;
+          state.logScope = discData.log_scope;
+          state.generatedAt = discData.generated_at;
+          updateCsvLink();
+          addWarnings(discData.warnings);
+
+          const discoveredServices = discData.services || [];
+          for (const svc of discoveredServices) {
+            const key = serviceKey(svc);
+            if (!state.servicesMap.has(key)) {
+              state.servicesMap.set(key, svc);
+            }
+          }
+          updateKpisAndProgress();
+          scheduleRender();
+
+          if (discoveredServices.length === 0) return;
+
+          await Promise.all([
+            processVulnQueue(platform, label, discoveredServices),
+            processLogQueue(platform, label, discoveredServices),
+          ]);
+        };
+
+        await Promise.all(platformSpecs.map((spec) => runPlatform(spec)));
 
         if (currentRunId !== state.runId || controller.signal.aborted) return;
         state.generatedAt = new Date().toISOString();
@@ -2167,6 +2566,9 @@
         "last_deployed_at",
         "has_vulnerabilities",
         "vulnerability_count",
+        "fix_availability",
+        "fixable_vulnerability_count",
+        "unfixable_vulnerability_count",
         "vulnerable_versions",
         "vulnerability_scan_status",
         "latest_http_method",
@@ -2195,6 +2597,9 @@
             item.last_deployed_at || "",
             formatHasVulnsLabel(item),
             item.vulnerability_count == null ? "" : item.vulnerability_count,
+            formatFixAvailabilityLabel(item),
+            item.fixable_vulnerability_count == null ? "" : item.fixable_vulnerability_count,
+            item.unfixable_vulnerability_count == null ? "" : item.unfixable_vulnerability_count,
             vulnVersions,
             item.vulnerability_scan_status || "",
             latest && latest.http_method ? latest.http_method : "",
@@ -2238,13 +2643,13 @@
       startStream();
     }
 
-    el.refreshBtn.addEventListener("click", startStream);
+    el.refreshBtn.addEventListener("click", () => startStream(true));
     el.stopBtn.addEventListener("click", () => stopStream("Stopped by user"));
     el.csvBtn.addEventListener("click", exportLoadedCsv);
-    el.lookbackSelect.addEventListener("change", startStream);
-    el.logScopeSelect.addEventListener("change", startStream);
+    el.lookbackSelect.addEventListener("change", () => startStream(false));
+    el.logScopeSelect.addEventListener("change", () => startStream(false));
     el.projectInput.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") startStream();
+      if (e.key === "Enter") startStream(false);
     });
 
     // Pure client-side sorting/filtering works instantaneously even mid-stream!
@@ -2259,6 +2664,7 @@
     const defaultDescColumns = new Set([
       "has_vulnerabilities",
       "vulnerability_count",
+      "fix_availability",
       "last_access_timestamp",
       "latest_request",
     ]);
@@ -2287,6 +2693,10 @@
       syncActiveKpi();
       renderTable();
     });
+    el.fixSelect.addEventListener("change", () => {
+      syncActiveKpi();
+      renderTable();
+    });
 
     document.querySelectorAll(".kpi-card").forEach((card) => {
       card.addEventListener("click", () => {
@@ -2295,18 +2705,27 @@
           el.platformSelect.value = "all";
           el.statusSelect.value = "all";
           el.vulnSelect.value = "all";
+          el.fixSelect.value = "all";
         } else if (key === "cloud_run" || key === "app_engine") {
           el.platformSelect.value = key;
           el.statusSelect.value = "all";
           el.vulnSelect.value = "all";
+          el.fixSelect.value = "all";
         } else if (key === "active" || key === "idle") {
           el.platformSelect.value = "all";
           el.statusSelect.value = key;
           el.vulnSelect.value = "all";
+          el.fixSelect.value = "all";
         } else if (key === "vulnerable") {
           el.platformSelect.value = "all";
           el.statusSelect.value = "all";
           el.vulnSelect.value = "vulnerable";
+          el.fixSelect.value = "all";
+        } else if (key === "has_fix") {
+          el.platformSelect.value = "all";
+          el.statusSelect.value = "all";
+          el.vulnSelect.value = "all";
+          el.fixSelect.value = "has_fix";
         }
         syncActiveKpi();
         renderTable();
