@@ -10,3 +10,4 @@ GCloud/
 .DS_Store
 *.log
 *.zip
+.vscode/mcp.json
